@@ -159,13 +159,32 @@ impl<'a> MayBeInto<String> for Mat<'a> {
     fn maybe_into(self) -> Result<String> {
         match self.mat_type() {
             Some(mat) if <String as DataType>::mat_type() == mat => {
-                // UTF-8 dims count code points: copy the stored byte count instead
-                let (data, n) = unsafe { ((*self.matvar_t).data as *const u8, (*self.matvar_t).nbytes) };
-                if data.is_null() || n == 0 {
+                // dims count characters (code points or UTF-16 units): use the stored byte count
+                let (data, nbytes, data_type) = unsafe {
+                    let m = &*self.matvar_t;
+                    (m.data as *const u8, m.nbytes, m.data_type)
+                };
+                if data.is_null() || nbytes == 0 {
                     return Ok(String::new());
                 }
-                let value = unsafe { std::slice::from_raw_parts(data, n) }.to_vec();
-                Ok(String::from_utf8(value)?)
+                let bytes = unsafe { std::slice::from_raw_parts(data, nbytes) };
+                match data_type {
+                    ffi::matio_types_MAT_T_UINT16 | ffi::matio_types_MAT_T_UTF16 => {
+                        // matio has already converted the code units to native byte order
+                        let units: Vec<u16> = bytes
+                            .chunks_exact(2)
+                            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                            .collect();
+                        // lone surrogates (valid in MATLAB) can't be held by a String
+                        Ok(String::from_utf16_lossy(&units))
+                    }
+                    // 8-bit chars (e.g. MATLAB -v6 files): UTF-8 if valid, Latin-1 otherwise
+                    ffi::matio_types_MAT_T_UINT8 => Ok(match std::str::from_utf8(bytes) {
+                        Ok(s) => s.to_string(),
+                        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+                    }),
+                    _ => Ok(String::from_utf8(bytes.to_vec())?),
+                }
             }
             _ => Err(MatioError::TypeMismatch(
                 self.name.clone(),

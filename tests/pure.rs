@@ -143,7 +143,7 @@ fn matio_roundtrip() {
         .unwrap()
         .var("f", vec!["cogito", "ergo sum"])
         .unwrap()
-        .var("g", "héllo €")
+        .var("g", "héllo € 🦀")
         .unwrap()
         .var("s", &Rec { a: 1.5, b: vec![7, 8] })
         .unwrap()
@@ -174,8 +174,9 @@ fn matio_roundtrip() {
     same!("e", Vec<f64>);
     same!("f", Vec<String>);
     same!("g", String);
-    assert_eq!(p.var::<String>("g").unwrap(), "héllo €");
-    assert_eq!(p.get("g").unwrap().dims(), [1, 7]);
+    assert_eq!(p.var::<String>("g").unwrap(), "héllo € 🦀");
+    // stored as UTF-16 code units, like MATLAB: 🦀 is a surrogate pair
+    assert_eq!(p.get("g").unwrap().dims(), [1, 10]);
     same!("h", Vec<i16>);
     assert_eq!(p.get("h").unwrap().dims(), [3, 4, 2]);
 

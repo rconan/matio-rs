@@ -99,6 +99,13 @@ macro_rules! impl_mat_type {
                     $(
                     (ffi::[<matio_classes_MAT_C_ $mat_c>], ffi::[<matio_types_MAT_T_ $mat_t>]) => Some(MatType::$mat_c),
                     )+
+                    // char data may also be stored as UTF-16 (MATLAB's default) or 8-bit
+                    (
+                        ffi::matio_classes_MAT_C_CHAR,
+                        ffi::matio_types_MAT_T_UINT16
+                        | ffi::matio_types_MAT_T_UTF16
+                        | ffi::matio_types_MAT_T_UINT8,
+                    ) => Some(MatType::CHAR),
                     _ => None
                 }
             }
