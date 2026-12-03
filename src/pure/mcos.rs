@@ -156,15 +156,24 @@ impl Objects {
         let name = |i: u32| (i as usize).checked_sub(1).and_then(|i| names.get(i));
         let region = |k: usize| words(&meta[offsets[k]..offsets[k + 1]]);
 
-        let classes: Vec<Option<&String>> =
-            region(1).as_chunks::<4>().0.iter().map(|c| name(c[1])).collect();
+        let classes: Vec<Option<&String>> = region(1)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| name(c[1]))
+            .collect();
         let saveobj = properties(&region(2))?;
         let objects: Vec<[u32; 6]> = region(3).as_chunks::<6>().0.to_vec();
         let normal = properties(&region(4))?;
 
         let mut strings = HashMap::new();
         for (id, &[class, _, _, save_id, norm_id, _]) in objects.iter().enumerate().skip(1) {
-            if classes.get(class as usize).copied().flatten().map(String::as_str) != Some("string")
+            if classes
+                .get(class as usize)
+                .copied()
+                .flatten()
+                .map(String::as_str)
+                != Some("string")
             {
                 continue;
             }
@@ -206,7 +215,11 @@ impl Objects {
         let [MAGIC, ndims, rest @ ..] = r.as_slice() else {
             return Ok(unsupported(vec![1, 1]));
         };
-        let dims: Vec<usize> = rest.iter().take(*ndims as usize).map(|&d| d as usize).collect();
+        let dims: Vec<usize> = rest
+            .iter()
+            .take(*ndims as usize)
+            .map(|&d| d as usize)
+            .collect();
         let ids = &rest[dims.len().min(rest.len())..];
         match (class, ids) {
             ("string", [id, _class_id]) if dims.iter().product::<usize>() == 1 => {
@@ -271,9 +284,15 @@ impl Builder {
             // classes: `string` is class 1
             vec![0, 0, 0, 0, 0, 2, 0, 0],
             // saveobj properties: object k has `any` = cell k + 2
-            [0, 0].into_iter().chain((0..n).flat_map(|k| [1, 1, 1, k])).collect(),
+            [0, 0]
+                .into_iter()
+                .chain((0..n).flat_map(|k| [1, 1, 1, k]))
+                .collect(),
             // objects
-            [0; 6].into_iter().chain((1..=n).flat_map(|id| [1, 0, 0, id, 0, id])).collect(),
+            [0; 6]
+                .into_iter()
+                .chain((1..=n).flat_map(|id| [1, 0, 0, id, 0, id]))
+                .collect(),
             vec![0, 0],
             vec![],
             vec![],
@@ -347,7 +366,12 @@ mod tests {
     fn string_payload_round_trip() {
         let s = StringArray::new(
             vec![2, 2],
-            vec![Some("a".into()), None, Some("".into()), Some("héllo 🦀!".into())],
+            vec![
+                Some("a".into()),
+                None,
+                Some("".into()),
+                Some("héllo 🦀!".into()),
+            ],
         )
         .unwrap();
         let p = encode_string(&s);

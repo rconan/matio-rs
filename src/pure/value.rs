@@ -284,7 +284,10 @@ pub enum Value {
     Sparse(Sparse),
     String(StringArray),
     /// A class this reader does not decode yet (objects, function handles, ...)
-    Unsupported { class: Class, dims: Vec<usize> },
+    Unsupported {
+        class: Class,
+        dims: Vec<usize>,
+    },
 }
 
 impl Value {

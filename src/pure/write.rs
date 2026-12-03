@@ -3,11 +3,11 @@
 //! Files are always written little-endian, with char data as UTF-16 code units
 //! (`miUTF16`), like MATLAB does.
 
+use super::mcos::Builder;
 use super::parse::{
     FLAG_COMPLEX, FLAG_LOGICAL, MI_COMPRESSED, MI_DOUBLE, MI_INT8, MI_INT16, MI_INT32, MI_INT64,
     MI_MATRIX, MI_SINGLE, MI_UINT8, MI_UINT16, MI_UINT32, MI_UINT64, MI_UTF16,
 };
-use super::mcos::Builder;
 use super::value::{Char, Class, Data, Numeric, Value};
 use super::{Compression, Error, Result, check_name};
 
@@ -82,7 +82,12 @@ pub(super) fn data_bytes(data: &Data) -> (u32, Vec<u8>) {
 /// MATLAB counts chars in UTF-16 code units: a row whose length was given in Unicode
 /// characters is resized to its number of code units.
 pub(super) fn char_units(c: &Char) -> Result<(Vec<usize>, Vec<u16>)> {
-    let units: Vec<u16> = c.chars().iter().collect::<String>().encode_utf16().collect();
+    let units: Vec<u16> = c
+        .chars()
+        .iter()
+        .collect::<String>()
+        .encode_utf16()
+        .collect();
     let dims = c.dims();
     let dims = if dims.iter().product::<usize>() == units.len() {
         dims.to_vec()
@@ -123,7 +128,11 @@ fn matrix(name: &str, value: &Value, objs: &Builder) -> Result<Vec<u8>> {
         Value::Sparse(s) => len32(s.nnz().max(1))?,
         _ => 0,
     };
-    element(&mut out, MI_UINT32, &[flags.to_le_bytes(), nzmax.to_le_bytes()].concat())?;
+    element(
+        &mut out,
+        MI_UINT32,
+        &[flags.to_le_bytes(), nzmax.to_le_bytes()].concat(),
+    )?;
 
     let (dims, units) = match value.as_char() {
         Some(c) => {
@@ -137,7 +146,11 @@ fn matrix(name: &str, value: &Value, objs: &Builder) -> Result<Vec<u8>> {
     }
     let dims = dims
         .iter()
-        .map(|&d| i32::try_from(d).map(i32::to_le_bytes).map_err(|_| Error::TooLarge(d)))
+        .map(|&d| {
+            i32::try_from(d)
+                .map(i32::to_le_bytes)
+                .map_err(|_| Error::TooLarge(d))
+        })
         .collect::<Result<Vec<_>>>()?
         .concat();
     element(&mut out, MI_INT32, &dims)?;
@@ -195,7 +208,8 @@ fn matrix(name: &str, value: &Value, objs: &Builder) -> Result<Vec<u8>> {
             };
             element(&mut out, MI_INT32, &int32(s.row_indices())?)?;
             element(&mut out, MI_INT32, &int32(s.col_ptrs())?)?;
-            let doubles = |v: &[f64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+            let doubles =
+                |v: &[f64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
             if s.is_logical() {
                 element(&mut out, MI_UINT8, &vec![1u8; s.nnz()])?;
             } else {
@@ -248,7 +262,11 @@ fn opaque(name: &str, class: &str, data: &[u8]) -> Result<Vec<u8>> {
 fn mcos_struct(value: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     element(&mut out, MI_UINT32, &[2u32.to_le_bytes(), [0; 4]].concat())?;
-    element(&mut out, MI_INT32, &[1i32.to_le_bytes(), 1i32.to_le_bytes()].concat())?;
+    element(
+        &mut out,
+        MI_INT32,
+        &[1i32.to_le_bytes(), 1i32.to_le_bytes()].concat(),
+    )?;
     element(&mut out, MI_INT8, b"")?;
     element(&mut out, MI_INT32, &5i32.to_le_bytes())?;
     element(&mut out, MI_INT8, b"MCOS\0")?;
@@ -272,7 +290,11 @@ fn subsystem(objs: &Builder) -> Result<Value> {
     element(&mut cell, MI_INT8, b"")?;
     for (k, v) in cells.iter().enumerate() {
         // MATLAB writes the second cell as an empty miMATRIX element
-        let data = if k == 1 { Vec::new() } else { matrix("", v, objs)? };
+        let data = if k == 1 {
+            Vec::new()
+        } else {
+            matrix("", v, objs)?
+        };
         element(&mut cell, MI_MATRIX, &data)?;
     }
     let wrapper = opaque("", "FileWrapper__", &cell)?;
@@ -295,7 +317,12 @@ fn subsystem(objs: &Builder) -> Result<Value> {
 }
 
 /// Encodes a top-level element: a variable, or the unnamed subsystem data
-fn top_level(name: &str, value: &Value, objs: &Builder, compression: Compression) -> Result<Vec<u8>> {
+fn top_level(
+    name: &str,
+    value: &Value,
+    objs: &Builder,
+    compression: Compression,
+) -> Result<Vec<u8>> {
     let mut el = Vec::new();
     element(&mut el, MI_MATRIX, &matrix(name, value, objs)?)?;
     Ok(match compression {

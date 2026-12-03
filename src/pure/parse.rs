@@ -249,8 +249,8 @@ fn parse_matrix(data: &[u8], e: Endian, objs: &Objects) -> Result<(String, Value
     if mi != MI_INT8 && mi != MI_UINT8 && mi != MI_UTF8 {
         return Err(malformed(format!("array name: invalid data type {mi}")));
     }
-    let name = String::from_utf8(name.to_vec())
-        .map_err(|_| malformed("array name is not valid UTF-8"))?;
+    let name =
+        String::from_utf8(name.to_vec()).map_err(|_| malformed("array name is not valid UTF-8"))?;
 
     let value = match class {
         Class::Double
@@ -371,7 +371,9 @@ fn parse_matrix(data: &[u8], e: Endian, objs: &Objects) -> Result<(String, Value
             if let Some(imag) = imag.as_mut() {
                 imag.truncate(nnz);
                 if imag.len() != nnz {
-                    return Err(malformed(format!("{name}: sparse imaginary part too short")));
+                    return Err(malformed(format!(
+                        "{name}: sparse imaginary part too short"
+                    )));
                 }
             }
             let mut sparse = Sparse::from_csc(nrows, ncols, col_ptrs, row_indices, real)
@@ -445,7 +447,11 @@ fn parse_subsystem(bytes: &[u8], offset: usize, e: Endian) -> Result<Objects> {
     };
     let (mi, data) = Cursor::new(stream.get(8..).unwrap_or_default(), se).element()?;
     expect_type(mi, MI_MATRIX, "subsystem")?;
-    match parse_matrix(data, se, &Objects::default())?.1.field("MCOS")?.first() {
+    match parse_matrix(data, se, &Objects::default())?
+        .1
+        .field("MCOS")?
+        .first()
+    {
         Some(Value::Cell(cells)) => Objects::from_cells(cells.cells()),
         _ => Err(malformed("subsystem without MATLAB objects")),
     }
@@ -454,7 +460,9 @@ fn parse_subsystem(bytes: &[u8], offset: usize, e: Endian) -> Result<Objects> {
 /// Parses a Level-5 MAT-file
 pub(crate) fn parse_file(bytes: &[u8]) -> Result<(String, Vec<(String, Value)>)> {
     if bytes.len() < HEADER_LEN {
-        return Err(Error::NotMat("file is shorter than the 128-byte header".into()));
+        return Err(Error::NotMat(
+            "file is shorter than the 128-byte header".into(),
+        ));
     }
     let endian = match &bytes[126..128] {
         b"IM" => Endian::Little,

@@ -93,7 +93,9 @@ fn concat(parts: &[&Data]) -> Data {
             }
         };
     }
-    cat!(Double, Single, Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64)
+    cat!(
+        Double, Single, Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64
+    )
 }
 
 /// Packs serialized elements into the most specific MATLAB array
@@ -340,7 +342,9 @@ impl ser::SerializeMap for MapSerializer {
         let key = to_value(key)?;
         let name = key
             .as_char()
-            .ok_or_else(|| Error::Serde(format!("map keys must be strings, found {}", key.class())))?
+            .ok_or_else(|| {
+                Error::Serde(format!("map keys must be strings, found {}", key.class()))
+            })?
             .to_row_string()?;
         self.key = Some(name);
         Ok(())
@@ -410,7 +414,9 @@ impl Num {
             // exact integers only; `as` saturates, the range check catches it
             Num::Float(f) if f.fract() == 0. && f.abs() < 2f64.powi(127) => f as i128,
             Num::Float(f) => {
-                return Err(Error::Serde(format!("{f} is not exactly representable as {target}")));
+                return Err(Error::Serde(format!(
+                    "{f} is not exactly representable as {target}"
+                )));
             }
         };
         T::try_from(i).map_err(|_| Error::Serde(format!("{i} is out of range for {target}")))
@@ -467,7 +473,9 @@ fn numeric_elements(n: Numeric) -> Vec<Value> {
             }
         };
     }
-    split!(Double, Single, Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64)
+    split!(
+        Double, Single, Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64
+    )
 }
 
 /// Splits a struct array into 1x1 structs, column-major
@@ -508,7 +516,13 @@ fn elements(value: Value) -> Result<Vec<Value>> {
             let logical = s.is_logical();
             Ok(s.to_dense()
                 .into_iter()
-                .map(|x| if logical { Value::from(x != 0.) } else { Value::from(x) })
+                .map(|x| {
+                    if logical {
+                        Value::from(x != 0.)
+                    } else {
+                        Value::from(x)
+                    }
+                })
                 .collect())
         }
         Value::String(s) => Ok(s
@@ -585,8 +599,9 @@ impl<'de> de::EnumAccess<'de> for EnumDeserializer {
     type Error = Error;
     type Variant = VariantDeserializer;
     fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant)> {
-        let variant =
-            seed.deserialize(IntoDeserializer::<'de, Error>::into_deserializer(self.variant))?;
+        let variant = seed.deserialize(IntoDeserializer::<'de, Error>::into_deserializer(
+            self.variant,
+        ))?;
         Ok((variant, VariantDeserializer(self.value)))
     }
 }
@@ -689,7 +704,9 @@ impl<'de> de::Deserializer<'de> for Value {
         let mut chars = s.chars();
         match (chars.next(), chars.next()) {
             (Some(c), None) => visitor.visit_char(c),
-            _ => Err(Error::Serde(format!("expected a single character, found {s:?}"))),
+            _ => Err(Error::Serde(format!(
+                "expected a single character, found {s:?}"
+            ))),
         }
     }
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {

@@ -53,16 +53,16 @@ MatFile::new()
 mod convert;
 mod mcos;
 mod parse;
-mod value;
-pub(crate) mod write;
 #[cfg(feature = "serde")]
 mod serde_value;
 #[cfg(feature = "v73")]
 mod v73;
+mod value;
+pub(crate) mod write;
 
-pub use value::{Cell, Char, Class, Data, Numeric, Sparse, StringArray, Struct, Value};
 #[cfg(feature = "serde")]
 pub use serde_value::{from_value, to_value};
+pub use value::{Cell, Char, Class, Data, Numeric, Sparse, StringArray, Struct, Value};
 
 use std::{
     io::{BufWriter, Read, Write},
@@ -234,16 +234,18 @@ impl MatFile {
     where
         T: for<'v> TryFrom<&'v Value, Error = Error>,
     {
-        let value = self
-            .get(name)
-            .ok_or_else(|| Error::NotFound(name.into()))?;
+        let value = self.get(name).ok_or_else(|| Error::NotFound(name.into()))?;
         T::try_from(value).map_err(|e| Error::Variable {
             name: name.into(),
             source: Box::new(e),
         })
     }
     /// Sets the variable `name`, replacing any variable of the same name
-    pub fn insert<N: Into<String>, V: Into<Value>>(&mut self, name: N, value: V) -> Result<&mut Self> {
+    pub fn insert<N: Into<String>, V: Into<Value>>(
+        &mut self,
+        name: N,
+        value: V,
+    ) -> Result<&mut Self> {
         let name = name.into();
         check_name(&name)?;
         let value = value.into();
@@ -326,9 +328,7 @@ impl MatFile {
     }
     /// Deserializes the variable `name` into a Rust value
     pub fn deserialize<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T> {
-        let value = self
-            .get(name)
-            .ok_or_else(|| Error::NotFound(name.into()))?;
+        let value = self.get(name).ok_or_else(|| Error::NotFound(name.into()))?;
         from_value(value.clone()).map_err(|e| Error::Variable {
             name: name.into(),
             source: Box::new(e),
