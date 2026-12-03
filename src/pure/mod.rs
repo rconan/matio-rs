@@ -1,8 +1,8 @@
 /*!
-Pure-Rust MAT-file reader and writer (experimental)
+Pure-Rust MAT-file reader and writer
 
-Reads and writes Level-5 MAT-files (MATLAB `-v6` and `-v7`) without the matio C library.
-Enabled with the `pure` feature.
+Reads and writes Level-5 MAT-files (MATLAB `-v6` and `-v7`). This is the backend of
+[crate::MatFile], and a lower-level API of its own built around [Value].
 
 Reading accepts compressed or uncompressed files of either byte order. Writing produces
 little-endian files, zlib-compressed by default like MATLAB's `-v7`, with text stored as
@@ -51,7 +51,7 @@ MatFile::new()
 mod convert;
 mod parse;
 mod value;
-mod write;
+pub(crate) mod write;
 #[cfg(feature = "serde")]
 mod serde_value;
 

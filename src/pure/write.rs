@@ -194,7 +194,7 @@ fn matrix(name: &str, value: &Value) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn header() -> [u8; 128] {
+pub(crate) fn header() -> [u8; 128] {
     let text = format!(
         "MATLAB 5.0 MAT-file, Platform: {}, Created by: matio-rs v{} (pure Rust)",
         std::env::consts::OS,
@@ -211,6 +211,27 @@ fn header() -> [u8; 128] {
     h
 }
 
+/// Encodes the top-level element of the variable `name`
+pub(crate) fn variable(name: &str, value: &Value, compression: Compression) -> Result<Vec<u8>> {
+    check_name(name)?;
+    let mut el = Vec::new();
+    element(&mut el, MI_MATRIX, &matrix(name, value)?)?;
+    Ok(match compression {
+        Compression::None => el,
+        Compression::Zlib => {
+            let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(&el)?;
+            let z = enc.finish()?;
+            // compressed elements are not padded
+            let mut out = Vec::with_capacity(z.len() + 8);
+            out.extend(MI_COMPRESSED.to_le_bytes());
+            out.extend(len32(z.len())?.to_le_bytes());
+            out.extend(z);
+            out
+        }
+    })
+}
+
 /// Writes a Level-5 MAT-file
 pub(crate) fn write_file<W: Write>(
     w: &mut W,
@@ -219,21 +240,7 @@ pub(crate) fn write_file<W: Write>(
 ) -> Result<()> {
     w.write_all(&header())?;
     for (name, value) in vars {
-        check_name(name)?;
-        let mut el = Vec::new();
-        element(&mut el, MI_MATRIX, &matrix(name, value)?)?;
-        match compression {
-            Compression::None => w.write_all(&el)?,
-            Compression::Zlib => {
-                let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-                enc.write_all(&el)?;
-                let z = enc.finish()?;
-                // compressed elements are not padded
-                w.write_all(&MI_COMPRESSED.to_le_bytes())?;
-                w.write_all(&len32(z.len())?.to_le_bytes())?;
-                w.write_all(&z)?;
-            }
-        }
+        w.write_all(&variable(name, value, compression)?)?;
     }
     Ok(())
 }

@@ -1,10 +1,18 @@
-use crate::{MatioError, Result};
-use std::{fs, io, marker::PhantomData, ops::Deref, path::Path, ptr};
+use crate::{
+    Mat, MatioError, Result,
+    pure::{self, Compression, Value},
+};
+use std::{cell::RefCell, fs::File, io::Write, marker::PhantomData, ops::Deref, path::Path};
 
 /// Mat file
 pub struct MatFile<'a> {
-    pub(crate) mat_t: *mut ffi::mat_t,
-    marker: PhantomData<&'a ffi::mat_t>,
+    inner: Inner,
+    marker: PhantomData<&'a ()>,
+}
+enum Inner {
+    Read(pure::MatFile),
+    /// variables are appended to the file as they are written
+    Write(RefCell<File>),
 }
 /// [Mat file](crate::MatFile) reader
 pub struct MatFileRead<'a>(MatFile<'a>);
@@ -15,23 +23,21 @@ impl<'a> Deref for MatFileRead<'a> {
     }
 }
 impl<'a> MatFileRead<'a> {
-    /// Returns the list of variables within a [MatFile]
+    /// Prints the name and dimensions of the variables within a [MatFile]
     pub fn info(&self) {
-        let matvar_t = unsafe { ffi::Mat_VarReadNextInfo(self.mat_t) };
-        if !matvar_t.is_null() {
-            let name = unsafe { std::ffi::CStr::from_ptr((*matvar_t).name) };
-            let rank = unsafe { (*matvar_t).rank } as usize;
-            let mut dims: Vec<u64> = Vec::with_capacity(rank);
-            unsafe {
-                ptr::copy((*matvar_t).dims as *mut _, dims.as_mut_ptr(), rank);
-                dims.set_len(rank);
-            }
-            println!(
-                "Matlab var.: {:?} with dims: {:?}",
-                name.to_str().unwrap(),
-                dims
-            );
-            self.info();
+        for (name, value) in self.pure().iter() {
+            println!("Matlab var.: {name:?} with dims: {:?}", value.dims());
+        }
+    }
+    /// Returns the names of the variables, in file order
+    pub fn names(&self) -> Vec<String> {
+        self.pure().names().map(String::from).collect()
+    }
+    /// Returns the content of the MAT-file as a [pure::MatFile]
+    pub fn pure(&self) -> &pure::MatFile {
+        match &self.0.inner {
+            Inner::Read(f) => f,
+            Inner::Write(_) => unreachable!("a reader is created from a loaded file"),
         }
     }
 }
@@ -44,42 +50,27 @@ impl<'a> Deref for MatFileWrite<'a> {
     }
 }
 impl<'a> MatFile<'a> {
-    pub(crate) fn from_ptr(mat_t: *mut ffi::mat_t) -> MatFile<'a> {
-        MatFile {
-            mat_t,
-            marker: PhantomData,
-        }
-    }
     /// Loads [Mat](crate::Mat) variables from a mat file
     ///
     /// ```
     /// use matio_rs::MatFile;
     /// # let file = tempfile::NamedTempFile::new().unwrap();
     /// # let data_path = file.path();
+    /// # MatFile::save(data_path)?;
     /// let mat_file = MatFile::load(data_path)?;
     /// # Ok::<(), matio_rs::MatioError>(())
     /// ```
     pub fn load<P: AsRef<Path>>(path: P) -> Result<MatFileRead<'a>> {
-        let attrs = fs::metadata(&path)?;
-        if attrs.is_file() {
-            let mat_name = std::ffi::CString::new(path.as_ref().to_str().unwrap())?;
-            let mat_t =
-                unsafe { ffi::Mat_Open(mat_name.as_ptr(), ffi::mat_acc_MAT_ACC_RDONLY as i32) };
-            if mat_t.is_null() {
-                Err(MatioError::MatOpen(
-                    path.as_ref().to_str().unwrap().to_string(),
-                ))
-            } else {
-                Ok(MatFileRead(MatFile::from_ptr(mat_t)))
-            }
-        } else {
-            Err(MatioError::NoFile(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("mat file {:?} not found", path.as_ref()),
-            )))
-        }
+        let file = pure::MatFile::load(path)?;
+        Ok(MatFileRead(MatFile {
+            inner: Inner::Read(file),
+            marker: PhantomData,
+        }))
     }
     /// Saves [Mat](crate::Mat) variables to a mat file
+    ///
+    /// The file is created right away, and each variable is appended to it uncompressed
+    /// as soon as it is written.
     ///
     /// ```
     /// use matio_rs::MatFile;
@@ -89,23 +80,31 @@ impl<'a> MatFile<'a> {
     /// # Ok::<(), matio_rs::MatioError>(())
     /// ```
     pub fn save<P: AsRef<Path>>(path: P) -> Result<MatFileWrite<'a>> {
-        let mat_name = std::ffi::CString::new(path.as_ref().to_str().unwrap())?;
-        let mat_t =
-            unsafe { ffi::Mat_CreateVer(mat_name.as_ptr(), ptr::null(), ffi::mat_ft_MAT_FT_MAT5) };
-        if mat_t.is_null() {
-            Err(MatioError::MatOpen(
-                path.as_ref().to_str().unwrap().to_string(),
-            ))
-        } else {
-            Ok(MatFileWrite(MatFile::from_ptr(mat_t)))
+        let mut file = File::create(path)?;
+        file.write_all(&pure::write::header())?;
+        Ok(MatFileWrite(MatFile {
+            inner: Inner::Write(RefCell::new(file)),
+            marker: PhantomData,
+        }))
+    }
+    /// The variable `name` of a loaded file
+    pub(crate) fn get(&self, name: &str) -> Result<&Value> {
+        match &self.inner {
+            Inner::Read(f) => f
+                .get(name)
+                .ok_or_else(|| MatioError::MatVarRead(name.into())),
+            Inner::Write(_) => Err(MatioError::WriteOnly),
         }
     }
-}
-
-impl<'a> Drop for MatFile<'a> {
-    fn drop(&mut self) {
-        if unsafe { ffi::Mat_Close(self.mat_t) } != 0 {
-            panic!("failed to close matfile")
-        }
+    /// Appends a variable to a file being saved
+    pub(crate) fn try_write(&self, var: Mat<'a>) -> Result<()> {
+        let Inner::Write(file) = &self.inner else {
+            return Err(MatioError::ReadOnly);
+        };
+        let name = var.name.clone();
+        let bytes = pure::write::variable(&name, &var.into_value(), Compression::None)
+            .map_err(|e| MatioError::from_pure(&name, e))?;
+        file.borrow_mut().write_all(&bytes)?;
+        Ok(())
     }
 }

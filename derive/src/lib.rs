@@ -66,7 +66,7 @@ fn get_fields(input: &DeriveInput) -> syn::Result<(Vec<TokenStream>, Vec<TokenSt
                         });
                     }
                     maybe_into.push(quote_spanned! {f.span()=>
-                       #field_ident: self.field(#field_name)?.get(0).unwrap().maybe_into()?
+                       #field_ident: self.field(#field_name)?.first().unwrap().maybe_into()?
                     });
                 }
                 Ok((maybe_from, maybe_into))

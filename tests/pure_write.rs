@@ -1,5 +1,4 @@
 //! Tests of the pure-Rust writer against the pure-Rust reader and matio
-#![cfg(feature = "pure")]
 
 use matio_rs::pure::{self, Cell, Compression, MatFile, Numeric, Struct, Value};
 use tempfile::NamedTempFile;

@@ -1,5 +1,4 @@
 //! Sparse arrays in the pure-Rust reader and writer
-#![cfg(feature = "pure")]
 
 use matio_rs::pure::{self, Class, Compression, Data, MatFile, Sparse, Value};
 
