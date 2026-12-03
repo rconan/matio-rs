@@ -1,10 +1,41 @@
 use std::path::PathBuf;
 
 fn main() {
-    let out = cmake::Config::new("matio")
+    let mut config = cmake::Config::new("matio");
+    config
         .define("MATIO_SHARED", "OFF")
-        .define("MATIO_MAT73", "OFF")
-        .build();
+        .define("MATIO_MAT73", "OFF");
+    // Point CMake at an explicitly provided zlib (required on Windows): without it,
+    // matio's `find_package(ZLIB)` can fail and matio is silently built without
+    // compression support
+    println!("cargo:rerun-if-env-changed=ZLIB_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=ZLIB_INCLUDE_DIR");
+    if let Ok(lib_dir) = std::env::var("ZLIB_LIB_DIR") {
+        let lib_dir = PathBuf::from(lib_dir);
+        let library = if cfg!(target_os = "windows") {
+            lib_dir.join("z.lib")
+        } else {
+            lib_dir.join("libz.a")
+        };
+        let include_dir = std::env::var("ZLIB_INCLUDE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| lib_dir.join("..").join("include"));
+        config
+            .define("ZLIB_LIBRARY", &library)
+            .define("ZLIB_INCLUDE_DIR", &include_dir);
+    }
+    let out = config.build();
+
+    // reading compressed (MATLAB -v7) files needs zlib
+    let matio_config = out.join("build").join("src").join("matioConfig.h");
+    let matio_config = std::fs::read_to_string(&matio_config)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", matio_config.display()));
+    if !matio_config.contains("#define HAVE_ZLIB 1") {
+        panic!(
+            "matio was built without zlib support: install zlib, or set ZLIB_LIB_DIR \
+             (and ZLIB_INCLUDE_DIR) to its location"
+        );
+    }
     println!(
         "cargo:rustc-link-search={}",
         dbg!(out.join("lib").display())
