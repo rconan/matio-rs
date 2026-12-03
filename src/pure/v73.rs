@@ -20,7 +20,7 @@
 
 use super::parse::{
     Endian, MI_DOUBLE, MI_INT8, MI_INT16, MI_INT32, MI_INT64, MI_SINGLE, MI_UINT8, MI_UINT16,
-    MI_UINT32, MI_UINT64, decode_chars, decode_numeric,
+    MI_UINT32, MI_UINT64, decode_numeric,
 };
 use super::value::{Cell, Char, Class, Data, Numeric, Sparse, Struct, Value};
 use super::write::{char_units, data_bytes, header_for};
@@ -146,22 +146,43 @@ fn matlab_dims(shape: &[u64]) -> Vec<usize> {
     dims
 }
 
-fn u64s(raw: &[u8]) -> Vec<u64> {
-    raw.as_chunks::<8>().0.iter().map(|&c| u64::from_le_bytes(c)).collect()
+/// Reads a dataset of a primitive type into data of that type
+///
+/// The typed readers decode a window at a time: the dataset is never held twice.
+fn read_data(ds: &Dataset, dtype: &DType) -> Result<Data> {
+    Ok(match dtype {
+        DType::F64 => Data::Double(ds.read_f64().map_err(h5)?),
+        DType::F32 => Data::Single(ds.read_f32().map_err(h5)?),
+        DType::I8 => Data::Int8(ds.read_i8().map_err(h5)?),
+        DType::U8 => Data::UInt8(ds.read_u8().map_err(h5)?),
+        DType::I16 => Data::Int16(ds.read_i16().map_err(h5)?),
+        DType::U16 => Data::UInt16(ds.read_u16().map_err(h5)?),
+        DType::I32 => Data::Int32(ds.read_i32().map_err(h5)?),
+        DType::U32 => Data::UInt32(ds.read_u32().map_err(h5)?),
+        DType::I64 => Data::Int64(ds.read_i64().map_err(h5)?),
+        DType::U64 => Data::UInt64(ds.read_u64().map_err(h5)?),
+        dt => return Err(Error::Unsupported(format!("HDF5 datatype {dt}"))),
+    })
+}
+
+/// Converts data stored as another type to `class`
+fn into_class(data: Data, class: Class) -> Result<Data> {
+    if data.class() == class {
+        return Ok(data);
+    }
+    let (mi, bytes) = data_bytes(&data);
+    decode_numeric(class, mi, &bytes, Endian::Little)
+}
+
+fn read_class(ds: &Dataset, class: Class) -> Result<Data> {
+    into_class(read_data(ds, &ds.dtype().map_err(h5)?)?, class)
 }
 
 fn usizes(ds: &Dataset) -> Result<Vec<usize>> {
-    let raw = ds.read_raw().map_err(h5)?;
-    match ds.dtype().map_err(h5)? {
-        DType::U64 => Ok(u64s(&raw).into_iter().map(|x| x as usize).collect()),
-        dt => {
-            let mi = mi_type(&dt)?;
-            let Data::UInt64(v) = decode_numeric(Class::UInt64, mi, &raw, Endian::Little)? else {
-                unreachable!()
-            };
-            Ok(v.into_iter().map(|x| x as usize).collect())
-        }
-    }
+    let Data::UInt64(v) = read_class(ds, Class::UInt64)? else {
+        unreachable!()
+    };
+    Ok(v.into_iter().map(|x| x as usize).collect())
 }
 
 /// Complex data split into its storage type, real part and imaginary part
@@ -270,8 +291,10 @@ fn read_dataset(ds: &Dataset) -> Result<Value> {
             .collect::<Result<Vec<_>>>()?;
         return Ok(Value::Cell(Cell { dims, cells }));
     }
-    let raw = ds.read_raw().map_err(h5)?;
-    if let Some((mi, re, im)) = split_complex(&dtype, &raw)? {
+    if matches!(dtype, DType::Compound(_)) {
+        let raw = ds.read_raw().map_err(h5)?;
+        let (mi, re, im) = split_complex(&dtype, &raw)?.expect("a compound datatype");
+        drop(raw);
         let class = numeric_class(&class)
             .ok_or_else(|| Error::Unsupported(format!("complex {class} arrays")))?;
         return Ok(Value::Numeric(Numeric {
@@ -281,22 +304,29 @@ fn read_dataset(ds: &Dataset) -> Result<Value> {
             logical: false,
         }));
     }
-    let mi = mi_type(&dtype)?;
+    let data = read_data(ds, &dtype)?;
     let value = match class.as_str() {
-        "char" => Value::Char(Char {
-            dims,
-            chars: decode_chars(MI_UINT16, &raw, Endian::Little)?,
-        }),
+        "char" => {
+            let Data::UInt16(units) = into_class(data, Class::UInt16)? else {
+                unreachable!()
+            };
+            Value::Char(Char {
+                dims,
+                chars: char::decode_utf16(units)
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|_| Error::Char)?,
+            })
+        }
         "logical" => Value::Numeric(Numeric {
             dims,
-            real: decode_numeric(Class::UInt8, mi, &raw, Endian::Little)?,
+            real: into_class(data, Class::UInt8)?,
             imag: None,
             logical: true,
         }),
         name => match numeric_class(name) {
             Some(class) => Value::Numeric(Numeric {
                 dims,
-                real: decode_numeric(class, mi, &raw, Endian::Little)?,
+                real: into_class(data, class)?,
                 imag: None,
                 logical: false,
             }),
@@ -425,19 +455,19 @@ fn read_sparse(g: &Group, nrows: usize, attrs: &Attrs) -> Result<Value> {
     if has("data") {
         let ds = g.dataset("data").map_err(h5)?;
         let dtype = ds.dtype().map_err(h5)?;
-        let raw = ds.read_raw().map_err(h5)?;
-        let double = |mi, bytes: &[u8]| -> Result<Vec<f64>> {
-            let Data::Double(v) = decode_numeric(Class::Double, mi, bytes, Endian::Little)? else {
+        let double = |data: Data| -> Result<Vec<f64>> {
+            let Data::Double(v) = into_class(data, Class::Double)? else {
                 unreachable!()
             };
             Ok(v)
         };
-        match split_complex(&dtype, &raw)? {
-            Some((mi, re, im)) => {
-                real = double(mi, &re)?;
-                imag = Some(double(mi, &im)?);
-            }
-            None => real = double(mi_type(&dtype)?, &raw)?,
+        if matches!(dtype, DType::Compound(_)) {
+            let raw = ds.read_raw().map_err(h5)?;
+            let (mi, re, im) = split_complex(&dtype, &raw)?.expect("a compound datatype");
+            real = double(decode_numeric(Class::Double, mi, &re, Endian::Little)?)?;
+            imag = Some(double(decode_numeric(Class::Double, mi, &im, Endian::Little)?)?);
+        } else {
+            real = double(read_data(&ds, &dtype)?)?;
         }
     }
     // the stored arrays may hold more entries than are used
@@ -457,11 +487,13 @@ fn read_sparse(g: &Group, nrows: usize, attrs: &Attrs) -> Result<Value> {
 }
 
 /// Parses a v7.3 MAT-file; variables are returned in name order
-pub(crate) fn parse_file(bytes: &[u8]) -> Result<(String, Vec<(String, Value)>)> {
-    let header = String::from_utf8_lossy(&bytes[..116])
+///
+/// The bytes are handed to the HDF5 reader, which holds them while the variables are read.
+pub(crate) fn parse_file(bytes: Vec<u8>) -> Result<(String, Vec<(String, Value)>)> {
+    let header = String::from_utf8_lossy(bytes.get(..116).unwrap_or_default())
         .trim_end_matches(['\0', ' '])
         .to_string();
-    let file = File::from_bytes(bytes.to_vec()).map_err(h5)?;
+    let file = File::from_bytes(bytes).map_err(h5)?;
     let root = file.root();
     let mut vars = Vec::new();
     let context = |name: &str| {

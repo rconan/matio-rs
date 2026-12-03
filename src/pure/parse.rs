@@ -398,7 +398,7 @@ pub(crate) fn parse_file(bytes: &[u8]) -> Result<(String, Vec<(String, Value)>)>
     match version {
         0x0100 => (),
         #[cfg(feature = "v73")]
-        0x0200 => return super::v73::parse_file(bytes),
+        0x0200 => return super::v73::parse_file(bytes.to_vec()),
         #[cfg(not(feature = "v73"))]
         0x0200 => {
             return Err(Error::Unsupported(

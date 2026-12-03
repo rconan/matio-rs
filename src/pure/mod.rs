@@ -137,6 +137,14 @@ pub enum Compression {
     Zlib,
 }
 
+/// The format of MAT-file bytes, from the version in their header
+fn version(bytes: &[u8]) -> Version {
+    match bytes.get(124..126) {
+        Some([0x00, 0x02]) | Some([0x02, 0x00]) => Version::V73,
+        _ => Version::V7,
+    }
+}
+
 /// Format of a written MAT-file
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Version {
@@ -167,28 +175,37 @@ impl MatFile {
     }
     /// Loads a MAT-file from disk
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Self::from_bytes(&std::fs::read(path)?)
+        Self::from_vec(std::fs::read(path)?)
     }
     /// Loads a MAT-file from a reader
     pub fn from_reader<R: Read>(mut reader: R) -> Result<Self> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
-        Self::from_bytes(&bytes)
+        Self::from_vec(bytes)
     }
     /// Loads a MAT-file from its bytes
+    ///
+    /// The bytes of a v7.3 file are copied for the HDF5 reader: [MatFile::load] and
+    /// [MatFile::from_reader] avoid that copy.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let (header, vars) = parse::parse_file(bytes)?;
-        // the version a loaded file is saved back with
-        let version = match bytes.get(124..126) {
-            Some([0x00, 0x02]) | Some([0x02, 0x00]) => Version::V73,
-            _ => Version::V7,
-        };
-        Ok(Self {
+        Ok(Self::parsed(parse::parse_file(bytes)?, version(bytes)))
+    }
+    /// Loads a MAT-file from bytes it takes ownership of
+    fn from_vec(bytes: Vec<u8>) -> Result<Self> {
+        match version(&bytes) {
+            #[cfg(feature = "v73")]
+            Version::V73 => Ok(Self::parsed(v73::parse_file(bytes)?, Version::V73)),
+            _ => Self::from_bytes(&bytes),
+        }
+    }
+    fn parsed((header, vars): (String, Vec<(String, Value)>), version: Version) -> Self {
+        Self {
             header,
             vars,
             compression: Compression::default(),
+            // the version a loaded file is saved back with
             version,
-        })
+        }
     }
     /// Descriptive text of the header of a loaded MAT-file (empty for a new one)
     pub fn header(&self) -> &str {
