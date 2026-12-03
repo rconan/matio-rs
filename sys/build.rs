@@ -33,6 +33,11 @@ fn main() {
         .clang_arg(&format!("-I{}", out.join("include").display()))
         .clang_arg("-Imatio/src")
         .header("wrapper.h")
+        // only matio's own API: system headers (stdio.h, ...) would bring in libc items such
+        // as `_IO_FILE`, whose generated layout checks break with some toolchains
+        .allowlist_function("Mat_.*")
+        .allowlist_type("mat_.*|matvar_t|matio_.*")
+        .allowlist_var("MAT.*")
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .generate()
         .expect("Unable to generate bindings");
