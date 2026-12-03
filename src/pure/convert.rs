@@ -1,6 +1,6 @@
 //! Conversions from [Value] into Rust types
 
-use super::value::{Class, Data, Value};
+use super::value::{Class, Data, Sparse, Value};
 use super::{Error, Result};
 
 fn mismatch(expected: impl ToString, found: impl ToString) -> Error {
@@ -108,5 +108,16 @@ impl TryFrom<&Value> for Vec<String> {
             Value::Char(c) => c.rows(),
             v => Err(mismatch("cell of char", v.class())),
         }
+    }
+}
+
+/// A sparse array
+impl TryFrom<&Value> for Sparse {
+    type Error = Error;
+    fn try_from(value: &Value) -> Result<Self> {
+        value
+            .as_sparse()
+            .cloned()
+            .ok_or_else(|| mismatch(Class::Sparse, value.class()))
     }
 }

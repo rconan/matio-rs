@@ -278,7 +278,8 @@ pub enum Value {
     Char(Char),
     Cell(Cell),
     Struct(Struct),
-    /// A class this reader does not decode yet (sparse, objects, function handles, ...)
+    Sparse(Sparse),
+    /// A class this reader does not decode yet (objects, function handles, ...)
     Unsupported { class: Class, dims: Vec<usize> },
 }
 
@@ -289,6 +290,7 @@ impl Value {
             Value::Char(v) => &v.dims,
             Value::Cell(v) => &v.dims,
             Value::Struct(v) => &v.dims,
+            Value::Sparse(v) => &v.dims,
             Value::Unsupported { dims, .. } => dims,
         }
     }
@@ -309,6 +311,7 @@ impl Value {
             Value::Char(_) => Class::Char,
             Value::Cell(_) => Class::Cell,
             Value::Struct(_) => Class::Struct,
+            Value::Sparse(_) => Class::Sparse,
             Value::Unsupported { class, .. } => *class,
         }
     }
@@ -333,6 +336,12 @@ impl Value {
     pub fn as_struct(&self) -> Option<&Struct> {
         match self {
             Value::Struct(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn as_sparse(&self) -> Option<&Sparse> {
+        match self {
+            Value::Sparse(v) => Some(v),
             _ => None,
         }
     }
@@ -628,5 +637,210 @@ impl From<Vec<String>> for Value {
 impl From<&[String]> for Value {
     fn from(s: &[String]) -> Self {
         Cell::row(s.iter().map(Value::from).collect()).into()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sparse arrays
+
+/// 2-D sparse array in compressed sparse column (CSC) format, like MATLAB stores it
+///
+/// MATLAB sparse arrays are `double` (real or complex) or `logical`; logical values are
+/// stored here as `1.0`. Within each column, row indices are strictly increasing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sparse {
+    pub(crate) dims: Vec<usize>,
+    /// `col_ptrs[j]..col_ptrs[j + 1]` indexes the entries of column `j`
+    pub(crate) col_ptrs: Vec<usize>,
+    pub(crate) row_indices: Vec<usize>,
+    pub(crate) real: Vec<f64>,
+    pub(crate) imag: Option<Vec<f64>>,
+    pub(crate) logical: bool,
+}
+
+impl Sparse {
+    /// Real sparse array from `(row, column, value)` triplets (0-based)
+    ///
+    /// Like MATLAB's `sparse(i, j, v, m, n)`, values at the same position are summed and
+    /// resulting zeros are dropped.
+    pub fn new<I>(nrows: usize, ncols: usize, triplets: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (usize, usize, f64)>,
+    {
+        let (col_ptrs, row_indices, real, _) = compress(
+            nrows,
+            ncols,
+            triplets.into_iter().map(|(i, j, v)| (i, j, v, 0.)),
+        )?;
+        Self::from_csc(nrows, ncols, col_ptrs, row_indices, real)
+    }
+    /// Complex sparse array from `(row, column, real, imaginary)` entries (0-based)
+    ///
+    /// Values at the same position are summed and resulting zeros are dropped.
+    pub fn complex<I>(nrows: usize, ncols: usize, entries: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (usize, usize, f64, f64)>,
+    {
+        let (col_ptrs, row_indices, real, imag) = compress(nrows, ncols, entries)?;
+        let mut sparse = Self::from_csc(nrows, ncols, col_ptrs, row_indices, real)?;
+        sparse.imag = Some(imag);
+        Ok(sparse)
+    }
+    /// Logical sparse array that is `true` at the given `(row, column)` positions (0-based)
+    pub fn logical<I>(nrows: usize, ncols: usize, positions: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (usize, usize)>,
+    {
+        let (col_ptrs, row_indices, real, _) = compress(
+            nrows,
+            ncols,
+            positions.into_iter().map(|(i, j)| (i, j, 1., 0.)),
+        )?;
+        let mut sparse = Self::from_csc(nrows, ncols, col_ptrs, row_indices, real)?;
+        // repeated positions summed above are still just `true`
+        sparse.real.iter_mut().for_each(|v| *v = 1.);
+        sparse.logical = true;
+        Ok(sparse)
+    }
+    /// Real sparse array from its CSC arrays (0-based), checked for consistency
+    pub fn from_csc(
+        nrows: usize,
+        ncols: usize,
+        col_ptrs: Vec<usize>,
+        row_indices: Vec<usize>,
+        values: Vec<f64>,
+    ) -> Result<Self> {
+        let invalid = |msg: String| Err(Error::Sparse(msg));
+        if col_ptrs.len() != ncols + 1 || col_ptrs[0] != 0 {
+            return invalid(format!(
+                "expected {} column pointers starting at 0, found {:?}",
+                ncols + 1,
+                &col_ptrs[..col_ptrs.len().min(4)]
+            ));
+        }
+        if col_ptrs.windows(2).any(|w| w[0] > w[1]) {
+            return invalid("column pointers decrease".into());
+        }
+        let nnz = col_ptrs[ncols];
+        if row_indices.len() != nnz || values.len() != nnz {
+            return invalid(format!(
+                "{nnz} entries, but {} row indices and {} values",
+                row_indices.len(),
+                values.len()
+            ));
+        }
+        for j in 0..ncols {
+            let rows = &row_indices[col_ptrs[j]..col_ptrs[j + 1]];
+            if rows.iter().any(|&i| i >= nrows) || rows.windows(2).any(|w| w[0] >= w[1]) {
+                return invalid(format!(
+                    "column {j}: row indices must be increasing and below {nrows}"
+                ));
+            }
+        }
+        Ok(Self {
+            dims: vec![nrows, ncols],
+            col_ptrs,
+            row_indices,
+            real: values,
+            imag: None,
+            logical: false,
+        })
+    }
+    pub fn dims(&self) -> &[usize] {
+        &self.dims
+    }
+    pub fn nrows(&self) -> usize {
+        self.dims[0]
+    }
+    pub fn ncols(&self) -> usize {
+        self.dims[1]
+    }
+    /// Number of stored (nonzero) entries
+    pub fn nnz(&self) -> usize {
+        self.row_indices.len()
+    }
+    /// CSC column pointers (`ncols + 1` entries)
+    pub fn col_ptrs(&self) -> &[usize] {
+        &self.col_ptrs
+    }
+    /// CSC row indices (0-based), one per stored entry
+    pub fn row_indices(&self) -> &[usize] {
+        &self.row_indices
+    }
+    /// Real parts of the stored entries (`1.0` for logical arrays)
+    pub fn real(&self) -> &[f64] {
+        &self.real
+    }
+    /// Imaginary parts of the stored entries, if the array is complex
+    pub fn imag(&self) -> Option<&[f64]> {
+        self.imag.as_deref()
+    }
+    pub fn is_complex(&self) -> bool {
+        self.imag.is_some()
+    }
+    pub fn is_logical(&self) -> bool {
+        self.logical
+    }
+    /// `(row, column, real value)` of the stored entries, column by column
+    pub fn triplets(&self) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
+        (0..self.ncols()).flat_map(move |j| {
+            (self.col_ptrs[j]..self.col_ptrs[j + 1])
+                .map(move |k| (self.row_indices[k], j, self.real[k]))
+        })
+    }
+    /// Dense column-major copy of the real part
+    pub fn to_dense(&self) -> Vec<f64> {
+        let mut dense = vec![0.; self.nrows() * self.ncols()];
+        for (i, j, v) in self.triplets() {
+            dense[i + j * self.nrows()] = v;
+        }
+        dense
+    }
+}
+
+/// Sorts entries column-major, sums duplicates and drops zeros
+#[allow(clippy::type_complexity)]
+fn compress<I>(
+    nrows: usize,
+    ncols: usize,
+    entries: I,
+) -> Result<(Vec<usize>, Vec<usize>, Vec<f64>, Vec<f64>)>
+where
+    I: IntoIterator<Item = (usize, usize, f64, f64)>,
+{
+    let mut entries: Vec<_> = entries.into_iter().collect();
+    if let Some(&(i, j, ..)) = entries.iter().find(|&&(i, j, ..)| i >= nrows || j >= ncols) {
+        return Err(Error::Sparse(format!(
+            "entry ({i}, {j}) is outside a {nrows}x{ncols} array"
+        )));
+    }
+    entries.sort_by_key(|&(i, j, ..)| (j, i));
+    let mut merged: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(entries.len());
+    for (i, j, re, im) in entries {
+        match merged.last_mut() {
+            Some(last) if last.0 == i && last.1 == j => {
+                last.2 += re;
+                last.3 += im;
+            }
+            _ => merged.push((i, j, re, im)),
+        }
+    }
+    merged.retain(|&(_, _, re, im)| re != 0. || im != 0.);
+    let mut col_ptrs = vec![0; ncols + 1];
+    for &(_, j, ..) in &merged {
+        col_ptrs[j + 1] += 1;
+    }
+    for j in 0..ncols {
+        col_ptrs[j + 1] += col_ptrs[j];
+    }
+    let row_indices = merged.iter().map(|e| e.0).collect();
+    let real = merged.iter().map(|e| e.2).collect();
+    let imag = merged.iter().map(|e| e.3).collect();
+    Ok((col_ptrs, row_indices, real, imag))
+}
+
+impl From<Sparse> for Value {
+    fn from(v: Sparse) -> Self {
+        Value::Sparse(v)
     }
 }

@@ -15,7 +15,9 @@
 //! Deserializing is lenient on numeric classes, since MATLAB saves numbers as `double` by
 //! default: any real numeric scalar converts to a Rust number if the value is exactly
 //! representable (`3.0` into `u8` works, `2.5` or `300` does not). Arrays are read
-//! column-major. `[]` deserializes as `None`, so `Some(vec![])` round-trips as `None`.
+//! column-major, and sparse arrays as their dense column-major values. `[]` deserializes
+//! as `None`, so `Some(vec![])` round-trips as `None`. Use [Sparse](super::Sparse) through
+//! [Value] to keep a sparse array sparse.
 
 use super::value::{Cell, Char, Data, Numeric, Struct, Value};
 use super::{Error, Result};
@@ -496,6 +498,17 @@ fn elements(value: Value) -> Result<Vec<Value>> {
         Value::Char(c) => Ok(c.rows()?.into_iter().map(Value::from).collect()),
         Value::Cell(c) => Ok(c.cells),
         Value::Struct(s) => Ok(struct_elements(s)),
+        Value::Sparse(s) if s.is_complex() => {
+            Err(Error::Unsupported("deserializing complex arrays".into()))
+        }
+        // dense column-major values
+        Value::Sparse(s) => {
+            let logical = s.is_logical();
+            Ok(s.to_dense()
+                .into_iter()
+                .map(|x| if logical { Value::from(x != 0.) } else { Value::from(x) })
+                .collect())
+        }
         v @ Value::Unsupported { .. } => Err(mismatch("an array", &v)),
     }
 }
