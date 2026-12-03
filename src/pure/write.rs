@@ -17,6 +17,7 @@ fn class_code(class: Class) -> Result<u32> {
         Class::Cell => 1,
         Class::Struct => 2,
         Class::Char => 4,
+        Class::Sparse => 5,
         Class::Double => 6,
         Class::Single => 7,
         Class::Int8 => 8,
@@ -79,15 +80,24 @@ fn matrix(name: &str, value: &Value) -> Result<Vec<u8>> {
 
     // array flags
     let mut flags = class_code(value.class())?;
-    if let Value::Numeric(n) = value {
-        if n.is_complex() {
-            flags |= FLAG_COMPLEX;
-        }
-        if n.is_logical() {
-            flags |= FLAG_LOGICAL;
-        }
+    let (complex, logical) = match value {
+        Value::Numeric(n) => (n.is_complex(), n.is_logical()),
+        Value::Sparse(s) => (s.is_complex(), s.is_logical()),
+        _ => (false, false),
+    };
+    if complex {
+        flags |= FLAG_COMPLEX;
     }
-    element(&mut out, MI_UINT32, &[flags.to_le_bytes(), [0; 4]].concat())?;
+    if logical {
+        flags |= FLAG_LOGICAL;
+    }
+    // the second word is the allocated number of entries of a sparse array; MATLAB
+    // allocates at least 1 and refuses to load an nzmax of 0
+    let nzmax = match value {
+        Value::Sparse(s) => len32(s.nnz().max(1))?,
+        _ => 0,
+    };
+    element(&mut out, MI_UINT32, &[flags.to_le_bytes(), nzmax.to_le_bytes()].concat())?;
 
     // MATLAB counts chars in UTF-16 code units
     let units: Option<Vec<u16>> = value
@@ -154,6 +164,29 @@ fn matrix(name: &str, value: &Value) -> Result<Vec<u8>> {
             element(&mut out, MI_INT8, &names)?;
             for v in &s.values {
                 element(&mut out, MI_MATRIX, &matrix("", v)?)?;
+            }
+        }
+        Value::Sparse(s) => {
+            let int32 = |v: &[usize]| -> Result<Vec<u8>> {
+                v.iter()
+                    .map(|&i| {
+                        i32::try_from(i)
+                            .map(i32::to_le_bytes)
+                            .map_err(|_| Error::TooLarge(i))
+                    })
+                    .collect::<Result<Vec<_>>>()
+                    .map(|b| b.concat())
+            };
+            element(&mut out, MI_INT32, &int32(s.row_indices())?)?;
+            element(&mut out, MI_INT32, &int32(s.col_ptrs())?)?;
+            let doubles = |v: &[f64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+            if s.is_logical() {
+                element(&mut out, MI_UINT8, &vec![1u8; s.nnz()])?;
+            } else {
+                element(&mut out, MI_DOUBLE, &doubles(s.real()))?;
+            }
+            if let Some(imag) = s.imag() {
+                element(&mut out, MI_DOUBLE, &doubles(imag))?;
             }
         }
         Value::Unsupported { .. } => unreachable!("rejected by class_code"),

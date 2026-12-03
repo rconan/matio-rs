@@ -2,7 +2,7 @@
 //!
 //! Reference: MathWorks, "MAT-File Format", Level 5 MAT-files.
 
-use super::value::{Cell, Char, Class, Data, Numeric, Struct, Value};
+use super::value::{Cell, Char, Class, Data, Numeric, Sparse, Struct, Value};
 use super::{Error, Result};
 use flate2::read::ZlibDecoder;
 use std::io::Read;
@@ -330,6 +330,50 @@ fn parse_matrix(data: &[u8], e: Endian) -> Result<(String, Value)> {
                 fields,
                 values,
             })
+        }
+        Class::Sparse => {
+            let &[nrows, ncols] = dims.as_slice() else {
+                return Err(malformed(format!(
+                    "{name}: sparse array of rank {}",
+                    dims.len()
+                )));
+            };
+            let mut indices = |what: &str| -> Result<Vec<usize>> {
+                let (mi, d) = c.element()?;
+                decode_as!(i64, mi, d, e)
+                    .into_iter()
+                    .map(|i| {
+                        usize::try_from(i)
+                            .map_err(|_| malformed(format!("{name}: negative sparse {what} {i}")))
+                    })
+                    .collect()
+            };
+            // row indices, then column pointers
+            let mut row_indices = indices("row index")?;
+            let col_ptrs = indices("column pointer")?;
+            let nnz = col_ptrs.get(ncols).copied().unwrap_or(0);
+            let (mi, d) = c.element()?;
+            let mut real = decode_as!(f64, mi, d, e);
+            let mut imag = if complex {
+                let (mi, d) = c.element()?;
+                Some(decode_as!(f64, mi, d, e))
+            } else {
+                None
+            };
+            // the stored arrays hold nzmax >= nnz entries
+            row_indices.truncate(nnz);
+            real.truncate(nnz);
+            if let Some(imag) = imag.as_mut() {
+                imag.truncate(nnz);
+                if imag.len() != nnz {
+                    return Err(malformed(format!("{name}: sparse imaginary part too short")));
+                }
+            }
+            let mut sparse = Sparse::from_csc(nrows, ncols, col_ptrs, row_indices, real)
+                .map_err(|err| malformed(format!("{name}: {err}")))?;
+            sparse.imag = imag;
+            sparse.logical = logical;
+            Value::Sparse(sparse)
         }
         class => Value::Unsupported { class, dims },
     };

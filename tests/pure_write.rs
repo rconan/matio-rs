@@ -190,8 +190,9 @@ fn errors() {
 
     // unsupported classes read from MATLAB can't be written
     let m = MatFile::load(format!("{DATA}/matlab_v7.mat")).unwrap();
-    let sp = m.get("sp").unwrap().clone();
-    let f = MatFile::new().with("sp", sp).unwrap();
+    let fh = m.get("fh").unwrap().clone();
+    assert!(matches!(fh, Value::Unsupported { .. }));
+    let f = MatFile::new().with("fh", fh).unwrap();
     assert!(matches!(f.to_bytes(), Err(pure::Error::Unsupported(_))));
 }
 

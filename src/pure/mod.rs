@@ -8,9 +8,9 @@ Reading accepts compressed or uncompressed files of either byte order. Writing p
 little-endian files, zlib-compressed by default like MATLAB's `-v7`, with text stored as
 UTF-16 like MATLAB does.
 
-Not supported yet: v7.3 (HDF5) and Level-4 files, and the sparse, object,
-function-handle and opaque classes (these are read as [Value::Unsupported] and can't
-be written).
+Not supported yet: v7.3 (HDF5) and Level-4 files, and the object, function-handle
+and opaque classes (these are read as [Value::Unsupported] and can't be written).
+Sparse arrays are read and written as [Sparse].
 
 Writing and reading back
 ```
@@ -55,7 +55,7 @@ mod write;
 #[cfg(feature = "serde")]
 mod serde_value;
 
-pub use value::{Cell, Char, Class, Data, Numeric, Struct, Value};
+pub use value::{Cell, Char, Class, Data, Numeric, Sparse, Struct, Value};
 #[cfg(feature = "serde")]
 pub use serde_value::{from_value, to_value};
 
@@ -104,6 +104,8 @@ pub enum Error {
     TooLarge(usize),
     #[error("{0}")]
     Serde(String),
+    #[error("invalid sparse array: {0}")]
+    Sparse(String),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
