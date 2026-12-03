@@ -18,7 +18,7 @@
 //! HDF5 dimensions are the MATLAB dimensions reversed, so the data keeps MATLAB's
 //! column-major order.
 
-use super::mcos::{Builder, CellSource, CellValue, Objects};
+use super::mcos::{Builder, CellSource, CellValue, Objects, object_class};
 use super::parse::{
     Endian, MI_DOUBLE, MI_INT8, MI_INT16, MI_INT32, MI_INT64, MI_SINGLE, MI_UINT8, MI_UINT16,
     MI_UINT32, MI_UINT64, decode_numeric,
@@ -860,7 +860,7 @@ impl<'v> Writer<'v> {
                 }
                 c.add(g.finish());
             }
-            Value::String(_) | Value::Table(_) => {
+            Value::String(_) | Value::Table(_) | Value::DateTime(_) => {
                 let reference = self.objs.reference(value);
                 let r = reference.as_numeric().expect("a uint32 array");
                 let ds = c.dataset(name);
@@ -869,11 +869,7 @@ impl<'v> Writer<'v> {
                 if self.raw {
                     ds.set_attr("MATLAB_class", ascii("uint32"));
                 } else {
-                    let class = if value.as_table().is_some() {
-                        "table"
-                    } else {
-                        "string"
-                    };
+                    let class = object_class(value).expect("an object");
                     ds.set_attr("MATLAB_class", ascii(class));
                     ds.set_attr("MATLAB_object_decode", AttrValue::I32(3));
                 }

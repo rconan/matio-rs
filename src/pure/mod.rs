@@ -9,10 +9,10 @@ Reading accepts compressed or uncompressed files of either byte order. Writing p
 little-endian files, zlib-compressed by default like MATLAB's `-v7`, with text stored as
 UTF-16 like MATLAB does.
 
-Sparse arrays are read and written as [Sparse], MATLAB `string` arrays as [StringArray]
-and tables as [Table]. Not supported: Level-4 files, and the other objects (`datetime`,
-timetables, classes, ...), function handles and Java objects, which are read as
-[Value::Unsupported] and can't be written.
+Sparse arrays are read and written as [Sparse], MATLAB `string` arrays as [StringArray],
+tables as [Table] and `datetime` arrays as [DateTime]. Not supported: Level-4 files, and
+the other objects (`duration`, timetables, classes, ...), function handles and Java
+objects, which are read as [Value::Unsupported] and can't be written.
 
 Writing and reading back
 ```
@@ -62,7 +62,9 @@ pub(crate) mod write;
 
 #[cfg(feature = "serde")]
 pub use serde_value::{from_value, to_value};
-pub use value::{Cell, Char, Class, Data, Numeric, Sparse, StringArray, Struct, Table, Value};
+pub use value::{
+    Cell, Char, Class, Data, DateTime, Numeric, Sparse, StringArray, Struct, Table, Value,
+};
 
 use std::{
     io::{BufWriter, Read, Write},

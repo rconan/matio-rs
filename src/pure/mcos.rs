@@ -25,7 +25,7 @@
 //! A table is a normal object with the properties `data` (a 1xN cell of the columns),
 //! `ndims`, `nrows`, `rownames`, `nvars`, `varnames` and `props` (its metadata struct).
 
-use super::value::{Cell, Char, Class, Data, Numeric, StringArray, Struct, Table, Value};
+use super::value::{Cell, Char, Class, Data, DateTime, Numeric, StringArray, Struct, Table, Value};
 use super::{Error, Result};
 use std::cell::Cell as Counter;
 use std::collections::HashMap;
@@ -164,6 +164,40 @@ fn decode_table(props: &HashMap<String, Value>) -> Result<Table> {
         columns,
         row_names,
         props: get("props").cloned().map(Box::new),
+    })
+}
+
+/// Builds a datetime array from the properties of a datetime object
+fn decode_datetime(props: &HashMap<String, Value>) -> Result<DateTime> {
+    let text = |name: &str| -> Result<String> {
+        match props.get(name) {
+            Some(v) if !v.is_empty() => String::try_from(v),
+            _ => Ok(String::new()),
+        }
+    };
+    let (dims, millis, fraction) = match props.get("data") {
+        Some(Value::Numeric(Numeric {
+            dims,
+            real: Data::Double(re),
+            imag,
+            ..
+        })) => {
+            let fraction = match imag {
+                Some(Data::Double(im)) => Some(im.clone()),
+                None => None,
+                Some(d) => return Err(malformed(format!("datetime data of class {}", d.class()))),
+            };
+            (dims.clone(), re.clone(), fraction)
+        }
+        None => (vec![0, 0], vec![], None),
+        Some(v) => return Err(malformed(format!("datetime data of class {}", v.class()))),
+    };
+    Ok(DateTime {
+        dims,
+        millis,
+        fraction,
+        time_zone: text("tz")?,
+        format: text("fmt")?,
     })
 }
 
@@ -368,6 +402,7 @@ impl<'s> Objects<'s> {
                     _ => return Err(malformed("string data not found")),
                 },
                 "table" => Value::Table(decode_table(&props)?),
+                "datetime" => Value::DateTime(decode_datetime(&props)?),
                 _ => Value::Unsupported {
                     class: Class::Object,
                     dims: vec![1, 1],
@@ -401,7 +436,9 @@ impl<'s> Objects<'s> {
             .collect();
         let ids = &rest[dims.len().min(rest.len())..];
         match (class, ids) {
-            ("string" | "table", [id, _class_id]) if dims.iter().product::<usize>() == 1 => {
+            ("string" | "table" | "datetime", [id, _class_id])
+                if dims.iter().product::<usize>() == 1 =>
+            {
                 self.object(*id)
             }
             _ => Ok(unsupported(dims)),
@@ -424,6 +461,7 @@ pub(crate) enum CellValue<'v> {
 enum Object<'v> {
     String(&'v StringArray),
     Table(&'v Table),
+    DateTime(&'v DateTime),
 }
 
 impl Object<'_> {
@@ -431,8 +469,55 @@ impl Object<'_> {
         match self {
             Object::String(_) => "string",
             Object::Table(_) => "table",
+            Object::DateTime(_) => "datetime",
         }
     }
+}
+
+/// The class name of a value written as an object
+pub(crate) fn object_class(value: &Value) -> Option<&'static str> {
+    Some(match value {
+        Value::String(_) => "string",
+        Value::Table(_) => "table",
+        Value::DateTime(_) => "datetime",
+        _ => return None,
+    })
+}
+
+/// The address identifying an object value
+fn key(value: &Value) -> *const () {
+    match value {
+        Value::String(s) => s as *const StringArray as *const (),
+        Value::Table(t) => t as *const Table as *const (),
+        Value::DateTime(t) => t as *const DateTime as *const (),
+        _ => unreachable!("not an object"),
+    }
+}
+
+/// The default property values of a class, as MATLAB writes them
+fn class_defaults(class: &str) -> Value {
+    let empty_char = || {
+        Value::Char(Char {
+            dims: vec![0, 0],
+            chars: vec![],
+        })
+    };
+    let (fields, values): (Vec<&str>, Vec<Value>) = match class {
+        "table" => (
+            vec!["data"],
+            vec![Value::Cell(Cell {
+                dims: vec![1, 0],
+                cells: vec![],
+            })],
+        ),
+        "datetime" => (vec!["fmt", "tz"], vec![empty_char(), empty_char()]),
+        _ => return empty_struct(vec![1, 0]),
+    };
+    Value::Struct(Struct {
+        dims: vec![1, 1],
+        fields: fields.into_iter().map(String::from).collect(),
+        values,
+    })
 }
 
 /// The objects of the variables being written: their ids and the subsystem cells
@@ -509,6 +594,23 @@ fn default_table_props() -> Value {
     })
 }
 
+/// Appends the property list of a normal object, and its values to the cells
+fn add_normal<'v>(
+    normal: &mut Vec<u32>,
+    cells: &mut Vec<CellValue<'v>>,
+    name: &mut impl FnMut(&str) -> u32,
+    props: Vec<(&str, CellValue<'v>)>,
+) {
+    normal.push(props.len() as u32);
+    for (p, v) in props {
+        normal.extend([name(p), 1, cells.len() as u32 - 2]);
+        cells.push(v);
+    }
+    if normal.len() % 2 == 1 {
+        normal.push(0); // padded to 8 bytes
+    }
+}
+
 /// The properties of a table object, in MATLAB's order
 const TABLE_PROPERTIES: [&str; 7] = [
     "data", "ndims", "nrows", "rownames", "nvars", "varnames", "props",
@@ -549,6 +651,7 @@ impl<'v> Builder<'v> {
                     self.collect(p);
                 }
             }
+            Value::DateTime(t) => self.add(key(value), Object::DateTime(t)),
             Value::Cell(c) => c.cells.iter().for_each(|v| self.collect(v)),
             Value::Struct(s) => s.values.iter().for_each(|v| self.collect(v)),
             _ => (),
@@ -557,14 +660,9 @@ impl<'v> Builder<'v> {
     pub(crate) fn is_empty(&self) -> bool {
         self.objects.is_empty()
     }
-    /// The object reference of a collected string array or table, a 6x1 `uint32` array
+    /// The object reference of a collected object, a 6x1 `uint32` array
     pub(crate) fn reference(&self, value: &Value) -> Value {
-        let key = match value {
-            Value::String(s) => s as *const StringArray as *const (),
-            Value::Table(t) => t as *const Table as *const (),
-            _ => unreachable!("not an object"),
-        };
-        let (id, class) = self.ids[&key];
+        let (id, class) = self.ids[&key(value)];
         numeric(vec![6, 1], Data::UInt32(vec![MAGIC, 2, 1, 1, id, class]))
     }
     /// The cells of the `FileWrapper__` object, after the metadata
@@ -599,7 +697,7 @@ impl<'v> Builder<'v> {
         };
         let (mut saveobj, mut normal, mut objects) = (vec![0u32, 0], vec![0u32, 0], vec![0u32; 6]);
         let (mut n_save, mut n_normal) = (0, 0);
-        let any_normal = self.objects.iter().any(|o| matches!(o, Object::Table(_)));
+        let any_normal = self.objects.iter().any(|o| !matches!(o, Object::String(_)));
         let classes = self.classes();
         for o in &self.objects {
             let class = classes.iter().position(|&c| c == o.class()).unwrap() as u32 + 1;
@@ -617,8 +715,6 @@ impl<'v> Builder<'v> {
                     objects.extend([class, 0, 0, n_save, 0, dep]);
                 }
                 Object::Table(t) => {
-                    n_normal += 1;
-                    normal.push(TABLE_PROPERTIES.len() as u32);
                     let props: [CellValue<'v>; 7] = [
                         CellValue::Columns(&t.columns),
                         CellValue::Owned(2f64.into()),
@@ -638,13 +734,29 @@ impl<'v> Builder<'v> {
                             None => CellValue::Owned(default_table_props()),
                         },
                     ];
-                    for (p, v) in TABLE_PROPERTIES.iter().zip(props) {
-                        normal.extend([name(p), 1, cells.len() as u32 - 2]);
-                        cells.push(v);
+                    let props: Vec<(&str, CellValue<'v>)> =
+                        TABLE_PROPERTIES.into_iter().zip(props).collect();
+                    n_normal += 1;
+                    add_normal(&mut normal, &mut cells, &mut name, props);
+                    objects.extend([class, 0, 0, 0, n_normal, n_normal]);
+                }
+                Object::DateTime(t) => {
+                    let data = Value::Numeric(Numeric {
+                        dims: t.dims.clone(),
+                        real: Data::Double(t.millis.clone()),
+                        imag: t.fraction.clone().map(Data::Double),
+                        logical: false,
+                    });
+                    // the time zone and format are only stored when set
+                    let mut props = vec![("data", CellValue::Owned(data))];
+                    if !t.time_zone.is_empty() {
+                        props.push(("tz", CellValue::Owned(t.time_zone.as_str().into())));
                     }
-                    if normal.len() % 2 == 1 {
-                        normal.push(0); // padded to 8 bytes
+                    if !t.format.is_empty() {
+                        props.push(("fmt", CellValue::Owned(t.format.as_str().into())));
                     }
+                    n_normal += 1;
+                    add_normal(&mut normal, &mut cells, &mut name, props);
                     objects.extend([class, 0, 0, 0, n_normal, n_normal]);
                 }
             }
@@ -654,16 +766,10 @@ impl<'v> Builder<'v> {
         let defaults = |with: bool| {
             let mut d = vec![empty_struct(vec![1, 0])];
             for c in &classes {
-                d.push(match (*c, with) {
-                    ("table", true) => Value::Struct(Struct {
-                        dims: vec![1, 1],
-                        fields: vec!["data".into()],
-                        values: vec![Value::Cell(Cell {
-                            dims: vec![1, 0],
-                            cells: vec![],
-                        })],
-                    }),
-                    _ => empty_struct(vec![1, 0]),
+                d.push(if with {
+                    class_defaults(c)
+                } else {
+                    empty_struct(vec![1, 0])
                 });
             }
             Value::Cell(Cell {

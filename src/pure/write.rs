@@ -3,7 +3,7 @@
 //! Files are always written little-endian, with char data as UTF-16 code units
 //! (`miUTF16`), like MATLAB does.
 
-use super::mcos::{Builder, CellValue};
+use super::mcos::{Builder, CellValue, object_class};
 use super::parse::{
     FLAG_COMPLEX, FLAG_LOGICAL, MI_COMPRESSED, MI_DOUBLE, MI_INT8, MI_INT16, MI_INT32, MI_INT64,
     MI_MATRIX, MI_SINGLE, MI_UINT8, MI_UINT16, MI_UINT32, MI_UINT64, MI_UTF16,
@@ -110,15 +110,10 @@ fn matrix(name: &str, value: &Value, objs: &Builder) -> Result<Vec<u8>> {
 /// Encodes the payload of a `miMATRIX` element; objects in the subsystem (`raw`) are plain
 /// `uint32` references, elsewhere they are wrapped as opaque objects
 fn encode(name: &str, value: &Value, objs: &Builder, raw: bool) -> Result<Vec<u8>> {
-    if let Value::String(_) | Value::Table(_) = value {
+    if let Some(class) = object_class(value) {
         if raw {
             return encode(name, &objs.reference(value), objs, raw);
         }
-        let class = if value.as_table().is_some() {
-            "table"
-        } else {
-            "string"
-        };
         return opaque(name, class, &matrix("", &objs.reference(value), objs)?);
     }
     let mut out = Vec::new();
@@ -233,7 +228,9 @@ fn encode(name: &str, value: &Value, objs: &Builder, raw: bool) -> Result<Vec<u8
                 element(&mut out, MI_DOUBLE, &doubles(imag))?;
             }
         }
-        Value::String(_) | Value::Table(_) => unreachable!("written as an object"),
+        Value::String(_) | Value::Table(_) | Value::DateTime(_) => {
+            unreachable!("written as an object")
+        }
         Value::Unsupported { .. } => unreachable!("rejected by class_code"),
     }
     Ok(out)
