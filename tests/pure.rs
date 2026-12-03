@@ -173,9 +173,9 @@ fn matio_roundtrip() {
     same!("d", String);
     same!("e", Vec<f64>);
     same!("f", Vec<String>);
-    // "g" (non-ASCII) is not compared: the matio writer sets the char dims to the UTF-8
-    // byte length while matio counts code points, so it writes bytes past the string end
-    // and the file content differs from what matio reads back.
+    same!("g", String);
+    assert_eq!(p.var::<String>("g").unwrap(), "héllo €");
+    assert_eq!(p.get("g").unwrap().dims(), [1, 7]);
     same!("h", Vec<i16>);
     assert_eq!(p.get("h").unwrap().dims(), [3, 4, 2]);
 

@@ -36,6 +36,22 @@ fn test_cell_string() {
 }
 
 #[test]
+fn test_string_non_ascii() {
+    let path = root();
+    let mat_file = MatFile::save(&path).unwrap();
+    mat_file.var("a", "héllo € 🦀").unwrap();
+    mat_file.var("b", vec!["ça", "va", "très bien"]).unwrap();
+    mat_file.var("e", "").unwrap();
+    let mat_file = MatFile::load(&path).unwrap();
+    let a: String = mat_file.var("a").unwrap();
+    assert_eq!(a, "héllo € 🦀");
+    let b: Vec<String> = mat_file.var("b").unwrap();
+    assert_eq!(b, ["ça", "va", "très bien"]);
+    let e: String = mat_file.var("e").unwrap();
+    assert_eq!(e, "");
+}
+
+#[test]
 fn test_read_write_scalar() {
     let path = root();
     let mat_file = MatFile::save(&path).unwrap();

@@ -159,12 +159,12 @@ impl<'a> MayBeInto<String> for Mat<'a> {
     fn maybe_into(self) -> Result<String> {
         match self.mat_type() {
             Some(mat) if <String as DataType>::mat_type() == mat => {
-                let n = self.len();
-                let mut value: Vec<u8> = Vec::with_capacity(n);
-                unsafe {
-                    ptr::copy((*self.matvar_t).data as *mut u8, value.as_mut_ptr(), n);
-                    value.set_len(n);
+                // UTF-8 dims count code points: copy the stored byte count instead
+                let (data, n) = unsafe { ((*self.matvar_t).data as *const u8, (*self.matvar_t).nbytes) };
+                if data.is_null() || n == 0 {
+                    return Ok(String::new());
                 }
+                let value = unsafe { std::slice::from_raw_parts(data, n) }.to_vec();
                 Ok(String::from_utf8(value)?)
             }
             _ => Err(MatioError::TypeMismatch(

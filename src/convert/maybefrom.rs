@@ -341,7 +341,8 @@ impl<'a> MayBeFrom<MatIterator<'a>> for Mat<'a> {
 impl<'a> MayBeFrom<&str> for Mat<'a> {
     fn maybe_from<S: Into<String>>(name: S, data: &str) -> Result<Self> {
         let c_name = CString::new(name.into())?;
-        let mut dims = [1, data.len()];
+        // matio counts UTF-8 char arrays in code points, not bytes
+        let mut dims = [1, data.chars().count()];
         let matvar_t = unsafe {
             ffi::Mat_VarCreate(
                 c_name.as_ptr(),
@@ -391,7 +392,8 @@ impl<'a> MayBeFrom<&[&str]> for Mat<'a> {
             )
         };
         for (i, s) in data.into_iter().enumerate() {
-            let mut dims = [1, s.len()];
+            // matio counts UTF-8 char arrays in code points, not bytes
+            let mut dims = [1, s.chars().count()];
             unsafe {
                 let matvar_t = ffi::Mat_VarCreate(
                     std::ptr::null_mut(),
