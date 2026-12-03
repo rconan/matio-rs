@@ -1,6 +1,6 @@
 MATLAB MAT-file I/O in pure Rust
 
-Reads and writes MAT-files: numeric, logical, char, cell, struct and sparse arrays.
+Reads and writes MAT-files: numeric, logical, char, cell, struct, sparse and `string` arrays.
 
 - Level-5 files (MATLAB `-v6` and `-v7`), compressed or not, in either byte order
 - v7.3 files (MATLAB `-v7.3`, HDF5-based, no 2 GB limit on variables) through the pure-Rust

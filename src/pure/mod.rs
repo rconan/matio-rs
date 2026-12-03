@@ -9,9 +9,10 @@ Reading accepts compressed or uncompressed files of either byte order. Writing p
 little-endian files, zlib-compressed by default like MATLAB's `-v7`, with text stored as
 UTF-16 like MATLAB does.
 
-Not supported: Level-4 files, and the object, function-handle and opaque classes (these
-are read as [Value::Unsupported] and can't be written).
-Sparse arrays are read and written as [Sparse].
+Sparse arrays are read and written as [Sparse], and MATLAB `string` arrays as
+[StringArray]. Not supported: Level-4 files, and the other objects (`datetime`, tables,
+classes, ...), function handles and Java objects, which are read as [Value::Unsupported]
+and can't be written.
 
 Writing and reading back
 ```
@@ -50,6 +51,7 @@ MatFile::new()
 */
 
 mod convert;
+mod mcos;
 mod parse;
 mod value;
 pub(crate) mod write;
@@ -58,7 +60,7 @@ mod serde_value;
 #[cfg(feature = "v73")]
 mod v73;
 
-pub use value::{Cell, Char, Class, Data, Numeric, Sparse, Struct, Value};
+pub use value::{Cell, Char, Class, Data, Numeric, Sparse, StringArray, Struct, Value};
 #[cfg(feature = "serde")]
 pub use serde_value::{from_value, to_value};
 

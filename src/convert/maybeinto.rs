@@ -1,6 +1,6 @@
 use crate::{
     Mat, MatioError, Result,
-    pure::{Sparse, Value},
+    pure::{Sparse, StringArray, Value},
 };
 
 /// Convert a [Mat] variable into a Rust data type
@@ -45,7 +45,7 @@ macro_rules! numeric {
 
 numeric! { f64, f32, i8, i16, i32, i64, u8, u16, u32, u64 }
 
-maybe_into! { String, Vec<String>, Sparse }
+maybe_into! { String, Vec<String>, Sparse, StringArray }
 
 impl<'a> MayBeInto<Mat<'a>> for Mat<'a> {
     fn maybe_into(self) -> Result<Mat<'a>> {

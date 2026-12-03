@@ -17,9 +17,11 @@
 //! representable (`3.0` into `u8` works, `2.5` or `300` does not). Arrays are read
 //! column-major, and sparse arrays as their dense column-major values. `[]` deserializes
 //! as `None`, so `Some(vec![])` round-trips as `None`. Use [Sparse](super::Sparse) through
-//! [Value] to keep a sparse array sparse.
+//! [Value] to keep a sparse array sparse. MATLAB `string` arrays deserialize like char
+//! arrays (into `String`, `Vec<String>`, ...), with `<missing>` as `None`; strings are
+//! serialized as char arrays.
 
-use super::value::{Cell, Char, Data, Numeric, Struct, Value};
+use super::value::{Cell, Char, Data, Numeric, StringArray, Struct, Value};
 use super::{Error, Result};
 use serde::{
     de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, Visitor},
@@ -509,8 +511,23 @@ fn elements(value: Value) -> Result<Vec<Value>> {
                 .map(|x| if logical { Value::from(x != 0.) } else { Value::from(x) })
                 .collect())
         }
+        Value::String(s) => Ok(s
+            .strings
+            .into_iter()
+            .map(|s| {
+                Value::String(StringArray {
+                    dims: vec![1, 1],
+                    strings: vec![s],
+                })
+            })
+            .collect()),
         v @ Value::Unsupported { .. } => Err(mismatch("an array", &v)),
     }
+}
+
+/// A 1x1 `<missing>` string
+fn is_missing(v: &Value) -> bool {
+    matches!(v, Value::String(s) if s.strings.as_slice() == [None])
 }
 
 struct SeqDeserializer(std::vec::IntoIter<Value>);
@@ -632,6 +649,10 @@ impl<'de> de::Deserializer<'de> for Value {
             Value::Char(ref c) if c.to_row_string().is_ok() => {
                 visitor.visit_string(c.to_row_string()?)
             }
+            Value::String(ref s) if s.strings.len() == 1 => match &s.strings[0] {
+                Some(s) => visitor.visit_string(s.clone()),
+                None => visitor.visit_unit(),
+            },
             Value::Struct(s) if s.len() == 1 => visitor.visit_map(MapDeserializer::new(s)),
             v => visitor.visit_seq(SeqDeserializer(elements(v)?.into_iter())),
         }
@@ -693,7 +714,7 @@ impl<'de> de::Deserializer<'de> for Value {
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        if is_empty_numeric(&self) {
+        if is_empty_numeric(&self) || is_missing(&self) {
             visitor.visit_none()
         } else {
             visitor.visit_some(self)
@@ -761,6 +782,7 @@ impl<'de> de::Deserializer<'de> for Value {
         match self {
             // unit variant
             Value::Char(c) => visitor.visit_enum(c.to_row_string()?.into_deserializer()),
+            v @ Value::String(_) => visitor.visit_enum(String::try_from(&v)?.into_deserializer()),
             // {Variant: data}
             Value::Struct(s) if s.len() == 1 && s.fields.len() == 1 => {
                 let (variant, value) = s.fields.into_iter().zip(s.values).next().unwrap();
