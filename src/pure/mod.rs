@@ -1,26 +1,49 @@
 /*!
-Pure-Rust MAT-file reader (experimental)
+Pure-Rust MAT-file reader and writer (experimental)
 
-Reads Level-5 MAT-files (MATLAB `-v6` and `-v7`, compressed or not, either byte order)
-without the matio C library. Enabled with the `pure` feature.
+Reads and writes Level-5 MAT-files (MATLAB `-v6` and `-v7`) without the matio C library.
+Enabled with the `pure` feature.
 
-Not supported yet: writing, v7.3 (HDF5) and Level-4 files, and the sparse, object,
-function-handle and opaque classes (these are returned as [Value::Unsupported]).
+Reading accepts compressed or uncompressed files of either byte order. Writing produces
+little-endian files, zlib-compressed by default like MATLAB's `-v7`, with text stored as
+UTF-16 like MATLAB does.
 
+Not supported yet: v7.3 (HDF5) and Level-4 files, and the sparse, object,
+function-handle and opaque classes (these are read as [Value::Unsupported] and can't
+be written).
+
+Writing and reading back
 ```
-# use tempfile::NamedTempFile;
-# let file = NamedTempFile::new().unwrap();
-# matio_rs::MatFile::save(&file)?
-#     .var("a", 1f64)?
-#     .var("b", vec![1u16, 2, 3])?
-#     .var("c", "qwerty")?;
-use matio_rs::pure::MatFile;
+use matio_rs::pure::{MatFile, Struct};
+# let file = tempfile::NamedTempFile::new().unwrap();
+
+MatFile::new()
+    .with("a", 1f64)?
+    .with("b", vec![1u16, 2, 3])?
+    .with("c", "qwerty")?
+    .with("d", vec!["cogito", "ergo sum"])?
+    .with("s", Struct::from_fields([("x", 1.5f64), ("y", 2.5)])?)?
+    .save(&file)?;
 
 let mat_file = MatFile::load(&file)?;
 let a: f64 = mat_file.var("a")?;
 let b: Vec<u16> = mat_file.var("b")?;
 let c: String = mat_file.var("c")?;
-# assert_eq!((a, b, c.as_str()), (1., vec![1, 2, 3], "qwerty"));
+let d: Vec<String> = mat_file.var("d")?;
+let x: f64 = mat_file.get("s").unwrap().field("x")?[0].try_into()?;
+# assert_eq!((a, b, c.as_str(), x), (1., vec![1, 2, 3], "qwerty", 1.5));
+# assert_eq!(d, ["cogito", "ergo sum"]);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+N-dimensional arrays are built from column-major data
+```
+use matio_rs::pure::{MatFile, Numeric};
+# let file = tempfile::NamedTempFile::new().unwrap();
+let data: Vec<i32> = (0..24).collect();
+MatFile::new()
+    .with("array", Numeric::new(vec![3, 4, 2], data)?)?
+    .save(&file)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 */
@@ -28,13 +51,17 @@ let c: String = mat_file.var("c")?;
 mod convert;
 mod parse;
 mod value;
+mod write;
 
 pub use value::{Cell, Char, Class, Data, Numeric, Struct, Value};
 
-use std::{io::Read, path::Path};
+use std::{
+    io::{BufWriter, Read, Write},
+    path::Path,
+};
 use thiserror::Error;
 
-/// Errors of the pure-Rust reader
+/// Errors of the pure-Rust reader and writer
 #[derive(Error, Debug)]
 pub enum Error {
     #[error(transparent)]
@@ -65,17 +92,51 @@ pub enum Error {
     FieldNotFound(String),
     #[error("invalid character data")]
     Char,
+    #[error("dimensions {dims:?} do not fit {len} elements (at least 2 dimensions are required)")]
+    Dims { dims: Vec<usize>, len: usize },
+    #[error("invalid MATLAB name: {0}")]
+    InvalidName(String),
+    #[error("{0} is too large for a Level-5 MAT-file")]
+    TooLarge(usize),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A MAT-file loaded in memory
-#[derive(Debug, Clone)]
+/// Checks a MATLAB variable or field name: a letter, then up to 62 letters, digits or `_`
+pub(crate) fn check_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.len() <= 63;
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::InvalidName(format!("{name:?}")))
+    }
+}
+
+/// Compression of the variables of a written MAT-file
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Compression {
+    /// Uncompressed, like MATLAB `-v6`
+    None,
+    /// zlib-compressed, like MATLAB `-v7`
+    #[default]
+    Zlib,
+}
+
+/// A MAT-file in memory
+#[derive(Debug, Clone, Default)]
 pub struct MatFile {
     header: String,
     vars: Vec<(String, Value)>,
+    compression: Compression,
 }
 
 impl MatFile {
+    /// Creates an empty MAT-file
+    pub fn new() -> Self {
+        Self::default()
+    }
     /// Loads a MAT-file from disk
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         Self::from_bytes(&std::fs::read(path)?)
@@ -89,9 +150,13 @@ impl MatFile {
     /// Loads a MAT-file from its bytes
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let (header, vars) = parse::parse_file(bytes)?;
-        Ok(Self { header, vars })
+        Ok(Self {
+            header,
+            vars,
+            compression: Compression::default(),
+        })
     }
-    /// Descriptive text of the MAT-file header
+    /// Descriptive text of the header of a loaded MAT-file (empty for a new one)
     pub fn header(&self) -> &str {
         &self.header
     }
@@ -119,5 +184,48 @@ impl MatFile {
             name: name.into(),
             source: Box::new(e),
         })
+    }
+    /// Sets the variable `name`, replacing any variable of the same name
+    pub fn insert<N: Into<String>, V: Into<Value>>(&mut self, name: N, value: V) -> Result<&mut Self> {
+        let name = name.into();
+        check_name(&name)?;
+        let value = value.into();
+        match self.vars.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, v)) => *v = value,
+            None => self.vars.push((name, value)),
+        }
+        Ok(self)
+    }
+    /// Sets the variable `name` and returns the MAT-file, for chaining
+    pub fn with<N: Into<String>, V: Into<Value>>(mut self, name: N, value: V) -> Result<Self> {
+        self.insert(name, value)?;
+        Ok(self)
+    }
+    /// Removes and returns the variable `name`
+    pub fn remove(&mut self, name: &str) -> Option<Value> {
+        let i = self.vars.iter().position(|(n, _)| n == name)?;
+        Some(self.vars.remove(i).1)
+    }
+    /// Sets the compression used when writing (zlib by default)
+    pub fn compression(mut self, compression: Compression) -> Self {
+        self.compression = compression;
+        self
+    }
+    /// Writes the MAT-file to disk
+    pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        let mut w = BufWriter::new(std::fs::File::create(path)?);
+        self.write_to(&mut w)?;
+        w.flush()?;
+        Ok(())
+    }
+    /// Writes the MAT-file to a writer
+    pub fn write_to<W: Write>(&self, mut writer: W) -> Result<()> {
+        write::write_file(&mut writer, &self.vars, self.compression)
+    }
+    /// Returns the bytes of the MAT-file
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.write_to(&mut bytes)?;
+        Ok(bytes)
     }
 }

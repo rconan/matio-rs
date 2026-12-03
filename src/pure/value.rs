@@ -346,3 +346,287 @@ impl Value {
             .field(name)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Construction from Rust data
+
+fn check_dims(dims: &[usize], len: usize) -> Result<()> {
+    if dims.len() >= 2 && dims.iter().product::<usize>() == len {
+        Ok(())
+    } else {
+        Err(Error::Dims {
+            dims: dims.to_vec(),
+            len,
+        })
+    }
+}
+
+macro_rules! data_from {
+    ( $( $t:ty => $v:ident ),+ ) => {
+        $(
+        impl From<Vec<$t>> for Data {
+            fn from(v: Vec<$t>) -> Self {
+                Data::$v(v)
+            }
+        }
+        impl From<&[$t]> for Data {
+            fn from(v: &[$t]) -> Self {
+                Data::$v(v.to_vec())
+            }
+        }
+        /// Scalar
+        impl From<$t> for Value {
+            fn from(x: $t) -> Self {
+                Numeric::row(vec![x]).into()
+            }
+        }
+        /// Row vector
+        impl From<Vec<$t>> for Value {
+            fn from(x: Vec<$t>) -> Self {
+                Numeric::row(x).into()
+            }
+        }
+        /// Row vector
+        impl From<&[$t]> for Value {
+            fn from(x: &[$t]) -> Self {
+                Numeric::row(x).into()
+            }
+        }
+        /// Row vector
+        impl From<&Vec<$t>> for Value {
+            fn from(x: &Vec<$t>) -> Self {
+                Numeric::row(x.as_slice()).into()
+            }
+        }
+        #[cfg(feature = "nalgebra")]
+        impl From<&nalgebra::DMatrix<$t>> for Value {
+            fn from(m: &nalgebra::DMatrix<$t>) -> Self {
+                // nalgebra storage is column-major, like MATLAB
+                Numeric::new(vec![m.nrows(), m.ncols()], m.as_slice())
+                    .expect("matrix dimensions match its data")
+                    .into()
+            }
+        }
+        #[cfg(feature = "faer")]
+        impl From<&faer::mat::Mat<$t>> for Value {
+            fn from(m: &faer::mat::Mat<$t>) -> Self {
+                let data: Vec<$t> = (0..m.ncols())
+                    .flat_map(|j| (0..m.nrows()).map(move |i| m[(i, j)]))
+                    .collect();
+                Numeric::new(vec![m.nrows(), m.ncols()], data)
+                    .expect("matrix dimensions match its data")
+                    .into()
+            }
+        }
+        )+
+    };
+}
+
+data_from! {
+    f64 => Double,
+    f32 => Single,
+    i8 => Int8,
+    u8 => UInt8,
+    i16 => Int16,
+    u16 => UInt16,
+    i32 => Int32,
+    u32 => UInt32,
+    i64 => Int64,
+    u64 => UInt64
+}
+
+impl Numeric {
+    /// Real N-dimensional array; `data` is column-major and `dims` has at least 2 entries
+    pub fn new(dims: Vec<usize>, data: impl Into<Data>) -> Result<Self> {
+        let real = data.into();
+        check_dims(&dims, real.len())?;
+        Ok(Self {
+            dims,
+            real,
+            imag: None,
+            logical: false,
+        })
+    }
+    /// Real row vector `[1, n]`
+    pub fn row(data: impl Into<Data>) -> Self {
+        let real = data.into();
+        Self {
+            dims: vec![1, real.len()],
+            real,
+            imag: None,
+            logical: false,
+        }
+    }
+    /// Complex N-dimensional array; both parts must have the same class and length
+    pub fn complex(dims: Vec<usize>, real: impl Into<Data>, imag: impl Into<Data>) -> Result<Self> {
+        let (real, imag) = (real.into(), imag.into());
+        if real.class() != imag.class() {
+            return Err(Error::TypeMismatch {
+                expected: real.class().to_string(),
+                found: imag.class().to_string(),
+            });
+        }
+        check_dims(&dims, real.len())?;
+        check_dims(&dims, imag.len())?;
+        Ok(Self {
+            dims,
+            real,
+            imag: Some(imag),
+            logical: false,
+        })
+    }
+    /// MATLAB `logical` N-dimensional array
+    pub fn logical(dims: Vec<usize>, data: &[bool]) -> Result<Self> {
+        check_dims(&dims, data.len())?;
+        Ok(Self {
+            dims,
+            real: Data::UInt8(data.iter().map(|&b| b as u8).collect()),
+            imag: None,
+            logical: true,
+        })
+    }
+}
+
+impl Char {
+    /// Char row vector; MATLAB counts its length in UTF-16 code units
+    pub fn new(s: &str) -> Self {
+        Self {
+            dims: vec![1, s.encode_utf16().count()],
+            chars: s.chars().collect(),
+        }
+    }
+}
+
+impl Cell {
+    /// Cell array; `cells` is column-major and `dims` has at least 2 entries
+    pub fn new(dims: Vec<usize>, cells: Vec<Value>) -> Result<Self> {
+        check_dims(&dims, cells.len())?;
+        Ok(Self { dims, cells })
+    }
+    /// Cell row vector `[1, n]`
+    pub fn row(cells: Vec<Value>) -> Self {
+        Self {
+            dims: vec![1, cells.len()],
+            cells,
+        }
+    }
+}
+
+impl Struct {
+    /// Scalar (1x1) structure from `(field name, value)` pairs
+    pub fn from_fields<N, V, I>(fields: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (N, V)>,
+        N: Into<String>,
+        V: Into<Value>,
+    {
+        let (fields, values): (Vec<String>, Vec<Value>) = fields
+            .into_iter()
+            .map(|(n, v)| (n.into(), v.into()))
+            .unzip();
+        Self::array(vec![1, 1], fields, values)
+    }
+    /// Structure array; `values` is element-major: `values[i * fields.len() + f]`
+    /// holds field `f` of the (column-major) element `i`
+    pub fn array(dims: Vec<usize>, fields: Vec<String>, values: Vec<Value>) -> Result<Self> {
+        for (i, f) in fields.iter().enumerate() {
+            super::check_name(f)?;
+            if fields[..i].contains(f) {
+                return Err(Error::InvalidName(format!("duplicate field {f}")));
+            }
+        }
+        let nel: usize = dims.iter().product();
+        if dims.len() < 2 || values.len() != nel * fields.len() {
+            return Err(Error::Dims {
+                dims,
+                len: values.len(),
+            });
+        }
+        Ok(Self {
+            dims,
+            fields,
+            values,
+        })
+    }
+}
+
+impl From<Numeric> for Value {
+    fn from(v: Numeric) -> Self {
+        Value::Numeric(v)
+    }
+}
+impl From<Char> for Value {
+    fn from(v: Char) -> Self {
+        Value::Char(v)
+    }
+}
+impl From<Cell> for Value {
+    fn from(v: Cell) -> Self {
+        Value::Cell(v)
+    }
+}
+impl From<Struct> for Value {
+    fn from(v: Struct) -> Self {
+        Value::Struct(v)
+    }
+}
+/// Logical scalar
+impl From<bool> for Value {
+    fn from(b: bool) -> Self {
+        Numeric::logical(vec![1, 1], &[b]).unwrap().into()
+    }
+}
+/// Logical row vector
+impl From<&[bool]> for Value {
+    fn from(b: &[bool]) -> Self {
+        Numeric::logical(vec![1, b.len()], b).unwrap().into()
+    }
+}
+/// Logical row vector
+impl From<Vec<bool>> for Value {
+    fn from(b: Vec<bool>) -> Self {
+        Value::from(b.as_slice())
+    }
+}
+/// Char row vector
+impl From<&str> for Value {
+    fn from(s: &str) -> Self {
+        Char::new(s).into()
+    }
+}
+/// Char row vector
+impl From<String> for Value {
+    fn from(s: String) -> Self {
+        Char::new(&s).into()
+    }
+}
+/// Char row vector
+impl From<&String> for Value {
+    fn from(s: &String) -> Self {
+        Char::new(s).into()
+    }
+}
+/// Cell row vector of char row vectors
+impl From<&[&str]> for Value {
+    fn from(s: &[&str]) -> Self {
+        Cell::row(s.iter().map(|&s| s.into()).collect()).into()
+    }
+}
+/// Cell row vector of char row vectors
+impl From<Vec<&str>> for Value {
+    fn from(s: Vec<&str>) -> Self {
+        Value::from(s.as_slice())
+    }
+}
+/// Cell row vector of char row vectors
+impl From<Vec<String>> for Value {
+    fn from(s: Vec<String>) -> Self {
+        Cell::row(s.into_iter().map(Value::from).collect()).into()
+    }
+}
+/// Cell row vector of char row vectors
+impl From<&[String]> for Value {
+    fn from(s: &[String]) -> Self {
+        Cell::row(s.iter().map(Value::from).collect()).into()
+    }
+}

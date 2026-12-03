@@ -1,0 +1,206 @@
+//! Level-5 MAT-file encoder
+//!
+//! Files are always written little-endian, with char data as UTF-16 code units
+//! (`miUTF16`), like MATLAB does.
+
+use super::parse::{
+    FLAG_COMPLEX, FLAG_LOGICAL, MI_COMPRESSED, MI_DOUBLE, MI_INT8, MI_INT16, MI_INT32, MI_INT64,
+    MI_MATRIX, MI_SINGLE, MI_UINT8, MI_UINT16, MI_UINT32, MI_UINT64, MI_UTF16,
+};
+use super::value::{Class, Data, Value};
+use super::{Compression, Error, Result, check_name};
+use flate2::write::ZlibEncoder;
+use std::io::Write;
+
+fn class_code(class: Class) -> Result<u32> {
+    Ok(match class {
+        Class::Cell => 1,
+        Class::Struct => 2,
+        Class::Char => 4,
+        Class::Double => 6,
+        Class::Single => 7,
+        Class::Int8 => 8,
+        Class::UInt8 => 9,
+        Class::Int16 => 10,
+        Class::UInt16 => 11,
+        Class::Int32 => 12,
+        Class::UInt32 => 13,
+        Class::Int64 => 14,
+        Class::UInt64 => 15,
+        class => return Err(Error::Unsupported(format!("writing {class} arrays"))),
+    })
+}
+
+fn len32(n: usize) -> Result<u32> {
+    u32::try_from(n).map_err(|_| Error::TooLarge(n))
+}
+
+/// Appends a data element, padded to 8 bytes
+///
+/// Payloads of 1 to 4 bytes use the small data element format; an empty payload
+/// can't, since a zero byte count would make the tag read as a regular one.
+fn element(out: &mut Vec<u8>, mi: u32, data: &[u8]) -> Result<()> {
+    if (1..=4).contains(&data.len()) {
+        out.extend(((data.len() as u32) << 16 | mi).to_le_bytes());
+        out.extend(data);
+        out.resize(out.len() + 4 - data.len(), 0);
+    } else {
+        out.extend(mi.to_le_bytes());
+        out.extend(len32(data.len())?.to_le_bytes());
+        out.extend(data);
+        out.resize(out.len() + (8 - data.len() % 8) % 8, 0);
+    }
+    Ok(())
+}
+
+fn data_bytes(data: &Data) -> (u32, Vec<u8>) {
+    macro_rules! le {
+        ($v:expr, $mi:expr) => {
+            ($mi, $v.iter().flat_map(|x| x.to_le_bytes()).collect())
+        };
+    }
+    match data {
+        Data::Double(v) => le!(v, MI_DOUBLE),
+        Data::Single(v) => le!(v, MI_SINGLE),
+        Data::Int8(v) => le!(v, MI_INT8),
+        Data::UInt8(v) => le!(v, MI_UINT8),
+        Data::Int16(v) => le!(v, MI_INT16),
+        Data::UInt16(v) => le!(v, MI_UINT16),
+        Data::Int32(v) => le!(v, MI_INT32),
+        Data::UInt32(v) => le!(v, MI_UINT32),
+        Data::Int64(v) => le!(v, MI_INT64),
+        Data::UInt64(v) => le!(v, MI_UINT64),
+    }
+}
+
+/// Encodes the payload of a `miMATRIX` element
+fn matrix(name: &str, value: &Value) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+
+    // array flags
+    let mut flags = class_code(value.class())?;
+    if let Value::Numeric(n) = value {
+        if n.is_complex() {
+            flags |= FLAG_COMPLEX;
+        }
+        if n.is_logical() {
+            flags |= FLAG_LOGICAL;
+        }
+    }
+    element(&mut out, MI_UINT32, &[flags.to_le_bytes(), [0; 4]].concat())?;
+
+    // MATLAB counts chars in UTF-16 code units
+    let units: Option<Vec<u16>> = value
+        .as_char()
+        .map(|c| c.chars().iter().collect::<String>().encode_utf16().collect());
+    let dims = match (&units, value.dims()) {
+        (Some(u), dims) if dims.iter().product::<usize>() != u.len() => {
+            if dims.len() == 2 && dims[0] <= 1 {
+                vec![1, u.len()]
+            } else {
+                return Err(Error::Dims {
+                    dims: dims.to_vec(),
+                    len: u.len(),
+                });
+            }
+        }
+        (_, dims) => dims.to_vec(),
+    };
+    if dims.len() < 2 {
+        return Err(Error::Rank(dims.len()));
+    }
+    let dims = dims
+        .iter()
+        .map(|&d| i32::try_from(d).map(i32::to_le_bytes).map_err(|_| Error::TooLarge(d)))
+        .collect::<Result<Vec<_>>>()?
+        .concat();
+    element(&mut out, MI_INT32, &dims)?;
+
+    element(&mut out, MI_INT8, name.as_bytes())?;
+
+    match value {
+        Value::Numeric(n) => {
+            let (mi, re) = data_bytes(n.real());
+            element(&mut out, mi, &re)?;
+            if let Some(imag) = n.imag() {
+                let (mi, im) = data_bytes(imag);
+                element(&mut out, mi, &im)?;
+            }
+        }
+        Value::Char(_) => {
+            let bytes: Vec<u8> = units
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            element(&mut out, MI_UTF16, &bytes)?;
+        }
+        Value::Cell(c) => {
+            for v in c.cells() {
+                element(&mut out, MI_MATRIX, &matrix("", v)?)?;
+            }
+        }
+        Value::Struct(s) => {
+            for f in s.fields() {
+                check_name(f)?;
+            }
+            // each name is NUL-terminated in a fixed-length slot
+            let len = s.fields().iter().map(String::len).max().unwrap_or(0) + 1;
+            element(&mut out, MI_INT32, &(len as i32).to_le_bytes())?;
+            let mut names = vec![0u8; len * s.fields().len()];
+            for (slot, f) in names.chunks_mut(len).zip(s.fields()) {
+                slot[..f.len()].copy_from_slice(f.as_bytes());
+            }
+            element(&mut out, MI_INT8, &names)?;
+            for v in &s.values {
+                element(&mut out, MI_MATRIX, &matrix("", v)?)?;
+            }
+        }
+        Value::Unsupported { .. } => unreachable!("rejected by class_code"),
+    }
+    Ok(out)
+}
+
+fn header() -> [u8; 128] {
+    let text = format!(
+        "MATLAB 5.0 MAT-file, Platform: {}, Created by: matio-rs v{} (pure Rust)",
+        std::env::consts::OS,
+        env!("CARGO_PKG_VERSION")
+    );
+    let mut h = [b' '; 128];
+    let n = text.len().min(116);
+    h[..n].copy_from_slice(&text.as_bytes()[..n]);
+    // subsystem data offset: none
+    h[116..124].fill(0);
+    h[124..126].copy_from_slice(&0x0100u16.to_le_bytes());
+    // endian indicator "MI" written as a little-endian u16
+    h[126..128].copy_from_slice(b"IM");
+    h
+}
+
+/// Writes a Level-5 MAT-file
+pub(crate) fn write_file<W: Write>(
+    w: &mut W,
+    vars: &[(String, Value)],
+    compression: Compression,
+) -> Result<()> {
+    w.write_all(&header())?;
+    for (name, value) in vars {
+        check_name(name)?;
+        let mut el = Vec::new();
+        element(&mut el, MI_MATRIX, &matrix(name, value)?)?;
+        match compression {
+            Compression::None => w.write_all(&el)?,
+            Compression::Zlib => {
+                let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(&el)?;
+                let z = enc.finish()?;
+                // compressed elements are not padded
+                w.write_all(&MI_COMPRESSED.to_le_bytes())?;
+                w.write_all(&len32(z.len())?.to_le_bytes())?;
+                w.write_all(&z)?;
+            }
+        }
+    }
+    Ok(())
+}

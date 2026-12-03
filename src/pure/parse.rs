@@ -10,25 +10,25 @@ use std::io::Read;
 const HEADER_LEN: usize = 128;
 
 // MAT-file data types
-const MI_INT8: u32 = 1;
-const MI_UINT8: u32 = 2;
-const MI_INT16: u32 = 3;
-const MI_UINT16: u32 = 4;
-const MI_INT32: u32 = 5;
-const MI_UINT32: u32 = 6;
-const MI_SINGLE: u32 = 7;
-const MI_DOUBLE: u32 = 9;
-const MI_INT64: u32 = 12;
-const MI_UINT64: u32 = 13;
-const MI_MATRIX: u32 = 14;
-const MI_COMPRESSED: u32 = 15;
-const MI_UTF8: u32 = 16;
-const MI_UTF16: u32 = 17;
-const MI_UTF32: u32 = 18;
+pub(super) const MI_INT8: u32 = 1;
+pub(super) const MI_UINT8: u32 = 2;
+pub(super) const MI_INT16: u32 = 3;
+pub(super) const MI_UINT16: u32 = 4;
+pub(super) const MI_INT32: u32 = 5;
+pub(super) const MI_UINT32: u32 = 6;
+pub(super) const MI_SINGLE: u32 = 7;
+pub(super) const MI_DOUBLE: u32 = 9;
+pub(super) const MI_INT64: u32 = 12;
+pub(super) const MI_UINT64: u32 = 13;
+pub(super) const MI_MATRIX: u32 = 14;
+pub(super) const MI_COMPRESSED: u32 = 15;
+pub(super) const MI_UTF8: u32 = 16;
+pub(super) const MI_UTF16: u32 = 17;
+pub(super) const MI_UTF32: u32 = 18;
 
 // array flags
-const FLAG_COMPLEX: u32 = 0x0800;
-const FLAG_LOGICAL: u32 = 0x0200;
+pub(super) const FLAG_COMPLEX: u32 = 0x0800;
+pub(super) const FLAG_LOGICAL: u32 = 0x0200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Endian {
