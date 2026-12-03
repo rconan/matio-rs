@@ -1,8 +1,14 @@
 MATLAB MAT-file I/O in pure Rust
 
-Reads and writes Level-5 MAT-files (MATLAB `-v6` and `-v7`): numeric, logical, char, cell,
-struct and sparse arrays, compressed or not, in either byte order. Text is written as UTF-16,
-like MATLAB does. v7.3 (HDF5) files are not supported.
+Reads and writes MAT-files: numeric, logical, char, cell, struct and sparse arrays.
+
+- Level-5 files (MATLAB `-v6` and `-v7`), compressed or not, in either byte order
+- v7.3 files (MATLAB `-v7.3`, HDF5-based, no 2 GB limit on variables) through the pure-Rust
+  [hdf5-pure](https://crates.io/crates/hdf5-pure) crate, with the default `v73` feature.
+  They are written uncompressed: MATLAB only loads v7.3 files in the HDF5 1.8 format, which
+  can't hold the compressed datasets hdf5-pure writes.
+
+Text is written as UTF-16, like MATLAB does.
 
 ```rust
 use matio_rs::MatFile;
@@ -16,7 +22,8 @@ let a: f64 = MatFile::load("data.mat")?.var("a")?;
 ```
 
 The lower-level [`pure`](https://docs.rs/matio-rs/latest/matio_rs/pure/) module works with
-whole files in memory and supports serde (`serde` feature).
+whole files in memory, writes v7.3 files (`MatFile::version`) and supports serde (`serde`
+feature).
 
 # From 1.x
 

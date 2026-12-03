@@ -158,7 +158,7 @@ macro_rules! decode_as {
     }};
 }
 
-fn decode_numeric(class: Class, mi: u32, data: &[u8], e: Endian) -> Result<Data> {
+pub(super) fn decode_numeric(class: Class, mi: u32, data: &[u8], e: Endian) -> Result<Data> {
     Ok(match class {
         Class::Double => Data::Double(decode_as!(f64, mi, data, e)),
         Class::Single => Data::Single(decode_as!(f32, mi, data, e)),
@@ -174,7 +174,7 @@ fn decode_numeric(class: Class, mi: u32, data: &[u8], e: Endian) -> Result<Data>
     })
 }
 
-fn decode_chars(mi: u32, data: &[u8], e: Endian) -> Result<Vec<char>> {
+pub(super) fn decode_chars(mi: u32, data: &[u8], e: Endian) -> Result<Vec<char>> {
     match mi {
         MI_UINT16 | MI_UTF16 => char::decode_utf16(prims!(data, e, u16))
             .collect::<std::result::Result<_, _>>()
@@ -397,9 +397,12 @@ pub(crate) fn parse_file(bytes: &[u8]) -> Result<(String, Vec<(String, Value)>)>
     let version = prims!(&bytes[124..126], endian, u16).next().unwrap();
     match version {
         0x0100 => (),
+        #[cfg(feature = "v73")]
+        0x0200 => return super::v73::parse_file(bytes.to_vec()),
+        #[cfg(not(feature = "v73"))]
         0x0200 => {
             return Err(Error::Unsupported(
-                "v7.3 (HDF5-based) MAT-files are not supported".into(),
+                "v7.3 (HDF5-based) MAT-files need the `v73` feature".into(),
             ));
         }
         v => return Err(Error::Unsupported(format!("MAT-file version {v:#06x}"))),
@@ -497,10 +500,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_v73() {
+    fn rejects_fake_v73() {
         let mut f = file(Endian::Little);
         f[124..126].copy_from_slice(&0x0200u16.to_le_bytes());
-        assert!(matches!(parse_file(&f), Err(Error::Unsupported(_))));
+        // without the v73 feature, or not an HDF5 file
+        assert!(parse_file(&f).is_err());
     }
 
     #[test]

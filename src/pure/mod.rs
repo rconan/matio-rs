@@ -1,15 +1,16 @@
 /*!
 Pure-Rust MAT-file reader and writer
 
-Reads and writes Level-5 MAT-files (MATLAB `-v6` and `-v7`). This is the backend of
-[crate::MatFile], and a lower-level API of its own built around [Value].
+Reads and writes Level-5 MAT-files (MATLAB `-v6` and `-v7`) and, with the default `v73`
+feature, HDF5-based v7.3 files (see [Version]). This is the backend of [crate::MatFile],
+and a lower-level API of its own built around [Value].
 
 Reading accepts compressed or uncompressed files of either byte order. Writing produces
 little-endian files, zlib-compressed by default like MATLAB's `-v7`, with text stored as
 UTF-16 like MATLAB does.
 
-Not supported yet: v7.3 (HDF5) and Level-4 files, and the object, function-handle
-and opaque classes (these are read as [Value::Unsupported] and can't be written).
+Not supported: Level-4 files, and the object, function-handle and opaque classes (these
+are read as [Value::Unsupported] and can't be written).
 Sparse arrays are read and written as [Sparse].
 
 Writing and reading back
@@ -54,6 +55,8 @@ mod value;
 pub(crate) mod write;
 #[cfg(feature = "serde")]
 mod serde_value;
+#[cfg(feature = "v73")]
+mod v73;
 
 pub use value::{Cell, Char, Class, Data, Numeric, Sparse, Struct, Value};
 #[cfg(feature = "serde")]
@@ -106,6 +109,8 @@ pub enum Error {
     Serde(String),
     #[error("invalid sparse array: {0}")]
     Sparse(String),
+    #[error("HDF5: {0}")]
+    Hdf5(String),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -132,12 +137,35 @@ pub enum Compression {
     Zlib,
 }
 
+/// The format of MAT-file bytes, from the version in their header
+fn version(bytes: &[u8]) -> Version {
+    match bytes.get(124..126) {
+        Some([0x00, 0x02]) | Some([0x02, 0x00]) => Version::V73,
+        _ => Version::V7,
+    }
+}
+
+/// Format of a written MAT-file
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Version {
+    /// Level 5, like MATLAB `-v7` (or `-v6` with [Compression::None])
+    #[default]
+    V7,
+    /// HDF5-based, like MATLAB `-v7.3` (`v73` feature): no 2 GB limit on variables
+    ///
+    /// Written uncompressed, whatever the [Compression]: MATLAB only loads v7.3 files in
+    /// the HDF5 1.8 format, which can't hold the compressed datasets this crate writes.
+    /// Compressed v7.3 files written by MATLAB are read.
+    V73,
+}
+
 /// A MAT-file in memory
 #[derive(Debug, Clone, Default)]
 pub struct MatFile {
     header: String,
     vars: Vec<(String, Value)>,
     compression: Compression,
+    version: Version,
 }
 
 impl MatFile {
@@ -147,28 +175,47 @@ impl MatFile {
     }
     /// Loads a MAT-file from disk
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Self::from_bytes(&std::fs::read(path)?)
+        Self::from_vec(std::fs::read(path)?)
     }
     /// Loads a MAT-file from a reader
     pub fn from_reader<R: Read>(mut reader: R) -> Result<Self> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
-        Self::from_bytes(&bytes)
+        Self::from_vec(bytes)
     }
     /// Loads a MAT-file from its bytes
+    ///
+    /// The bytes of a v7.3 file are copied for the HDF5 reader: [MatFile::load] and
+    /// [MatFile::from_reader] avoid that copy.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let (header, vars) = parse::parse_file(bytes)?;
-        Ok(Self {
+        Ok(Self::parsed(parse::parse_file(bytes)?, version(bytes)))
+    }
+    /// Loads a MAT-file from bytes it takes ownership of
+    fn from_vec(bytes: Vec<u8>) -> Result<Self> {
+        match version(&bytes) {
+            #[cfg(feature = "v73")]
+            Version::V73 => Ok(Self::parsed(v73::parse_file(bytes)?, Version::V73)),
+            _ => Self::from_bytes(&bytes),
+        }
+    }
+    fn parsed((header, vars): (String, Vec<(String, Value)>), version: Version) -> Self {
+        Self {
             header,
             vars,
             compression: Compression::default(),
-        })
+            // the version a loaded file is saved back with
+            version,
+        }
     }
     /// Descriptive text of the header of a loaded MAT-file (empty for a new one)
     pub fn header(&self) -> &str {
         &self.header
     }
-    /// Variable names, in file order
+    /// Format of the file: of the loaded file, or the one it is written with
+    pub fn file_version(&self) -> Version {
+        self.version
+    }
+    /// Variable names, in file order (name order for v7.3 files)
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.vars.iter().map(|(n, _)| n.as_str())
     }
@@ -214,9 +261,27 @@ impl MatFile {
         let i = self.vars.iter().position(|(n, _)| n == name)?;
         Some(self.vars.remove(i).1)
     }
-    /// Sets the compression used when writing (zlib by default)
+    /// Sets the compression used when writing (zlib by default; v7 files only)
     pub fn compression(mut self, compression: Compression) -> Self {
         self.compression = compression;
+        self
+    }
+    /// Sets the format used when writing (v7 by default, or the format of a loaded file)
+    ///
+    /// ```
+    /// # #[cfg(feature = "v73")] {
+    /// use matio_rs::pure::{MatFile, Version};
+    /// # let file = tempfile::NamedTempFile::new().unwrap();
+    /// MatFile::new()
+    ///     .with("a", vec![1f64, 2., 3.])?
+    ///     .version(Version::V73)
+    ///     .save(&file)?;
+    /// assert_eq!(MatFile::load(&file)?.file_version(), Version::V73);
+    /// # }
+    /// # Ok::<(), matio_rs::pure::Error>(())
+    /// ```
+    pub fn version(mut self, version: Version) -> Self {
+        self.version = version;
         self
     }
     /// Writes the MAT-file to disk
@@ -228,7 +293,15 @@ impl MatFile {
     }
     /// Writes the MAT-file to a writer
     pub fn write_to<W: Write>(&self, mut writer: W) -> Result<()> {
-        write::write_file(&mut writer, &self.vars, self.compression)
+        match self.version {
+            Version::V7 => write::write_file(&mut writer, &self.vars, self.compression),
+            #[cfg(feature = "v73")]
+            Version::V73 => v73::write_file(&mut writer, &self.vars),
+            #[cfg(not(feature = "v73"))]
+            Version::V73 => Err(Error::Unsupported(
+                "writing v7.3 MAT-files needs the `v73` feature".into(),
+            )),
+        }
     }
     /// Returns the bytes of the MAT-file
     pub fn to_bytes(&self) -> Result<Vec<u8>> {

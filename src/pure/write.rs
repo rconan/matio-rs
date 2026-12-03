@@ -7,7 +7,7 @@ use super::parse::{
     FLAG_COMPLEX, FLAG_LOGICAL, MI_COMPRESSED, MI_DOUBLE, MI_INT8, MI_INT16, MI_INT32, MI_INT64,
     MI_MATRIX, MI_SINGLE, MI_UINT8, MI_UINT16, MI_UINT32, MI_UINT64, MI_UTF16,
 };
-use super::value::{Class, Data, Value};
+use super::value::{Char, Class, Data, Value};
 use super::{Compression, Error, Result, check_name};
 use flate2::write::ZlibEncoder;
 use std::io::Write;
@@ -54,7 +54,7 @@ fn element(out: &mut Vec<u8>, mi: u32, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn data_bytes(data: &Data) -> (u32, Vec<u8>) {
+pub(super) fn data_bytes(data: &Data) -> (u32, Vec<u8>) {
     macro_rules! le {
         ($v:expr, $mi:expr) => {
             ($mi, $v.iter().flat_map(|x| x.to_le_bytes()).collect())
@@ -72,6 +72,26 @@ fn data_bytes(data: &Data) -> (u32, Vec<u8>) {
         Data::Int64(v) => le!(v, MI_INT64),
         Data::UInt64(v) => le!(v, MI_UINT64),
     }
+}
+
+/// The UTF-16 code units of a char array, and its dimensions counted in code units
+///
+/// MATLAB counts chars in UTF-16 code units: a row whose length was given in Unicode
+/// characters is resized to its number of code units.
+pub(super) fn char_units(c: &Char) -> Result<(Vec<usize>, Vec<u16>)> {
+    let units: Vec<u16> = c.chars().iter().collect::<String>().encode_utf16().collect();
+    let dims = c.dims();
+    let dims = if dims.iter().product::<usize>() == units.len() {
+        dims.to_vec()
+    } else if dims.len() == 2 && dims[0] <= 1 {
+        vec![1, units.len()]
+    } else {
+        return Err(Error::Dims {
+            dims: dims.to_vec(),
+            len: units.len(),
+        });
+    };
+    Ok((dims, units))
 }
 
 /// Encodes the payload of a `miMATRIX` element
@@ -99,22 +119,12 @@ fn matrix(name: &str, value: &Value) -> Result<Vec<u8>> {
     };
     element(&mut out, MI_UINT32, &[flags.to_le_bytes(), nzmax.to_le_bytes()].concat())?;
 
-    // MATLAB counts chars in UTF-16 code units
-    let units: Option<Vec<u16>> = value
-        .as_char()
-        .map(|c| c.chars().iter().collect::<String>().encode_utf16().collect());
-    let dims = match (&units, value.dims()) {
-        (Some(u), dims) if dims.iter().product::<usize>() != u.len() => {
-            if dims.len() == 2 && dims[0] <= 1 {
-                vec![1, u.len()]
-            } else {
-                return Err(Error::Dims {
-                    dims: dims.to_vec(),
-                    len: u.len(),
-                });
-            }
+    let (dims, units) = match value.as_char() {
+        Some(c) => {
+            let (dims, units) = char_units(c)?;
+            (dims, Some(units))
         }
-        (_, dims) => dims.to_vec(),
+        None => (value.dims().to_vec(), None),
     };
     if dims.len() < 2 {
         return Err(Error::Rank(dims.len()));
@@ -195,8 +205,13 @@ fn matrix(name: &str, value: &Value) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn header() -> [u8; 128] {
+    header_for(0x0100, "MATLAB 5.0 MAT-file", "")
+}
+
+/// The 128-byte header of a MAT-file `version` (0x0100: Level 5, 0x0200: v7.3)
+pub(super) fn header_for(version: u16, kind: &str, suffix: &str) -> [u8; 128] {
     let text = format!(
-        "MATLAB 5.0 MAT-file, Platform: {}, Created by: matio-rs v{} (pure Rust)",
+        "{kind}, Platform: {}, Created by: matio-rs v{} (pure Rust){suffix}",
         std::env::consts::OS,
         env!("CARGO_PKG_VERSION")
     );
@@ -205,7 +220,7 @@ pub(crate) fn header() -> [u8; 128] {
     h[..n].copy_from_slice(&text.as_bytes()[..n]);
     // subsystem data offset: none
     h[116..124].fill(0);
-    h[124..126].copy_from_slice(&0x0100u16.to_le_bytes());
+    h[124..126].copy_from_slice(&version.to_le_bytes());
     // endian indicator "MI" written as a little-endian u16
     h[126..128].copy_from_slice(b"IM");
     h

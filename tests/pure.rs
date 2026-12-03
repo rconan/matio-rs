@@ -5,10 +5,14 @@ use tempfile::NamedTempFile;
 
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
 
-/// Checks every variable of `tests/data/gen.m` (`-v6` and `-v7` files)
+/// Checks every variable of `tests/data/gen.m` (`-v6`, `-v7` and `-v7.3` files)
 fn check_matlab_file(file: &str) {
     let f = pure::MatFile::load(format!("{DATA}/{file}")).unwrap();
-    assert!(f.header().starts_with("MATLAB 5.0 MAT-file"));
+    if file.contains("v73") {
+        assert!(f.header().starts_with("MATLAB 7.3 MAT-file"));
+    } else {
+        assert!(f.header().starts_with("MATLAB 5.0 MAT-file"));
+    }
 
     assert_eq!(f.var::<f64>("d").unwrap(), std::f64::consts::PI);
     assert_eq!(f.var::<Vec<f64>>("v").unwrap(), [3., 1., 4., 1., 6.]);
@@ -101,8 +105,15 @@ fn matlab_v6_uncompressed() {
     check_matlab_file("matlab_v6.mat");
 }
 
+#[cfg(feature = "v73")]
 #[test]
-fn matlab_v73_rejected() {
+fn matlab_v73_hdf5() {
+    check_matlab_file("matlab_v73.mat");
+}
+
+#[cfg(not(feature = "v73"))]
+#[test]
+fn matlab_v73_needs_feature() {
     let err = pure::MatFile::load(format!("{DATA}/matlab_v73.mat")).unwrap_err();
     assert!(matches!(err, pure::Error::Unsupported(_)), "{err}");
 }

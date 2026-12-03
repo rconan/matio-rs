@@ -1,7 +1,9 @@
 /*!
 # MATLAB MAT-file I/O in pure Rust
 
-Reads and writes Level-5 MAT-files (MATLAB `-v6` and `-v7`) without any C dependency.
+Reads and writes MAT-files without any C dependency: Level 5 (MATLAB `-v6` and `-v7`), and
+HDF5-based v7.3 with the default `v73` feature. [MatFile] reads every format and writes
+Level 5; v7.3 files are written with [pure::MatFile::version].
 
 Up to version 1.x, this crate wrapped the [MATIO](https://github.com/tbeu/matio) C library.
 The same [MatFile] API is now implemented on top of the [pure] module, which also offers a
