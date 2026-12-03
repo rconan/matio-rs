@@ -1,50 +1,149 @@
 use crate::{
-    MatArray, MatFile, MatFileRead, MatFileWrite, MatType, MatioError, MayBeFrom, MayBeInto, Result,
+    MatArray, MatFile, MatFileRead, MatFileWrite, MatioError, MayBeFrom, MayBeInto, Result,
+    pure::{self, Struct, Value},
 };
-use std::{ffi::CStr, marker::PhantomData, ptr, slice::from_raw_parts};
+use std::marker::PhantomData;
 
 /// Matlab variable
+///
+/// A named [Value]. The fields of a structure are held as [Mat]s, so they can be
+/// borrowed with [Mat::field].
 pub struct Mat<'a> {
     pub(crate) name: String,
-    pub(crate) matvar_t: *mut ffi::matvar_t,
-    pub(crate) fields: Option<Vec<Mat<'a>>>,
-    pub(crate) marker: PhantomData<&'a ffi::matvar_t>,
-    pub(crate) as_ref: bool,
+    pub(crate) inner: Inner<'a>,
+    pub(crate) marker: PhantomData<&'a ()>,
 }
-impl<'a> Drop for Mat<'a> {
-    fn drop(&mut self) {
-        if let Some(mut fields) = self.fields.take() {
-            fields.iter_mut().for_each(|mat| {
-                mat.matvar_t = ptr::null_mut();
-            })
-        }
-        if !self.as_ref {
-            unsafe {
-                ffi::Mat_VarFree(self.matvar_t);
+
+pub(crate) enum Inner<'a> {
+    Value(Value),
+    /// a structure array: `fields[i * names.len() + f]` is field `f` of element `i`
+    Struct {
+        dims: Vec<usize>,
+        names: Vec<String>,
+        fields: Vec<Mat<'a>>,
+    },
+}
+
+impl<'a> Mat<'a> {
+    /// Creates the Matlab variable `name` from anything that converts into a [Value]
+    ///
+    /// ```
+    /// use matio_rs::{Mat, MatFile, pure::Sparse};
+    /// # let file = tempfile::NamedTempFile::new().unwrap();
+    /// let sp = Sparse::new(3, 3, [(0, 0, 1.), (2, 1, 2.)])?;
+    /// MatFile::save(&file)?.write(Mat::new("sp", sp));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new<S: Into<String>, V: Into<Value>>(name: S, value: V) -> Self {
+        Self::from_value(name.into(), value.into())
+    }
+    pub(crate) fn from_value(name: String, value: Value) -> Self {
+        let inner = match value {
+            Value::Struct(Struct {
+                dims,
+                fields: names,
+                values,
+            }) => {
+                let fields = values
+                    .into_iter()
+                    .zip(names.iter().cycle())
+                    .map(|(v, n)| Mat::from_value(n.clone(), v))
+                    .collect();
+                Inner::Struct {
+                    dims,
+                    names,
+                    fields,
+                }
             }
+            value => Inner::Value(value),
+        };
+        Mat {
+            name,
+            inner,
+            marker: PhantomData,
+        }
+    }
+    /// Returns the name of the Matlab variable
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    /// Returns the Matlab variable as a [Value]
+    pub fn into_value(self) -> Value {
+        match self.inner {
+            Inner::Value(v) => v,
+            Inner::Struct {
+                dims,
+                names,
+                fields,
+            } => Value::Struct(Struct {
+                dims,
+                fields: names,
+                values: fields.into_iter().map(Mat::into_value).collect(),
+            }),
+        }
+    }
+    /// The [Value] of a variable that isn't a structure
+    pub(crate) fn value(&self) -> Result<&Value> {
+        match &self.inner {
+            Inner::Value(v) => Ok(v),
+            Inner::Struct { .. } => Err(MatioError::TypeMismatch(
+                self.name.clone(),
+                "an array".into(),
+                pure::Class::Struct.to_string(),
+            )),
+        }
+    }
+    /// Returns the rank (# of dimensions) of the Matlab variable
+    pub fn rank(&self) -> usize {
+        self.dims().len()
+    }
+    /// Returns the dimensions of the Matlab variable
+    pub fn dims(&self) -> Vec<usize> {
+        match &self.inner {
+            Inner::Value(v) => v.dims().to_vec(),
+            Inner::Struct { dims, .. } => dims.clone(),
+        }
+    }
+    /// Returns the number of elements of the Matlab variable
+    pub fn len(&self) -> usize {
+        self.dims().into_iter().product()
+    }
+    /// Returns `true` if the Matlab variable has no elements
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Returns the field `name` from a Matlab structure, one [Mat] per structure element
+    pub fn field<S: Into<String>>(&self, name: S) -> Result<Vec<&Mat<'_>>> {
+        let Inner::Struct { fields, .. } = &self.inner else {
+            let found = self.value()?.class().to_string();
+            return Err(MatioError::TypeMismatch(
+                self.name.clone(),
+                pure::Class::Struct.to_string(),
+                found,
+            ));
+        };
+        let field_name: String = name.into();
+        let field_value: Vec<&Mat> = fields.iter().filter(|f| f.name == field_name).collect();
+        if field_value.is_empty() {
+            Err(MatioError::FieldNotFound(field_name))
+        } else {
+            Ok(field_value)
         }
     }
 }
+
 impl<'a> MatFile<'a> {
     /// Read from a [MatFile] the Matlab [Mat] variable `name`
     pub fn read<S: Into<String>>(&self, name: S) -> Result<Mat<'a>> {
-        let c_name = std::ffi::CString::new(name.into())?;
-        let matvar_t = unsafe { ffi::Mat_VarRead(self.mat_t, c_name.as_ptr()) };
-        if matvar_t.is_null() {
-            Err(MatioError::MatVarRead(c_name.to_str().unwrap().to_string()))
-        } else {
-            Mat::from_ptr(c_name.to_str()?, matvar_t)
-        }
+        let name = name.into();
+        let value = self.get(&name)?.clone();
+        Ok(Mat::from_value(name, value))
     }
     /// Write to a [MatFile] the Matlab [Mat] variable `name`
+    ///
+    /// Errors are ignored: use [MatFileWrite::var] to get them.
     pub fn write(&self, var: Mat<'a>) -> &Self {
-        unsafe {
-            ffi::Mat_VarWrite(
-                self.mat_t,
-                var.matvar_t,
-                ffi::matio_compression_MAT_COMPRESSION_NONE,
-            );
-        }
+        let _ = self.try_write(var);
         self
     }
 }
@@ -79,6 +178,7 @@ impl<'a> MatFileRead<'a> {
         self.read(name).and_then(|mat| mat.maybe_into())
     }
 }
+
 impl<'a> MatFileWrite<'a> {
     /// Write to a [MatFileWrite]r the Matlab [Mat] variable `name`
     ///
@@ -98,7 +198,7 @@ impl<'a> MatFileWrite<'a> {
         Mat<'a>: MayBeFrom<T>,
     {
         let mat: Mat<'a> = MayBeFrom::<T>::maybe_from(name, data)?;
-        self.write(mat);
+        self.try_write(mat)?;
         Ok(self)
     }
     /// Write to a [MatFileWrite]r the Matlab [Mat] variable `name` as a N-dimensition array [MatArray]
@@ -111,98 +211,5 @@ impl<'a> MatFileWrite<'a> {
         let mat_array = MatArray::new(data, dims);
         self.var(name, mat_array)?;
         Ok(self)
-    }
-}
-impl<'a> Mat<'a> {
-    /// Returns the rank (# of dimensions) of the Matlab variable
-    pub fn rank(&self) -> usize {
-        unsafe { (*self.matvar_t).rank as usize }
-    }
-    /// Returns the dimensions of the Matlab variable
-    pub fn dims(&self) -> Vec<usize> {
-        let rank = self.rank();
-        let mut dims: Vec<usize> = Vec::with_capacity(rank);
-        unsafe {
-            ptr::copy((*self.matvar_t).dims, dims.as_mut_ptr(), rank);
-            dims.set_len(rank);
-        };
-        dims
-    }
-    /// Returns the number of elements of the Matlab variable
-    pub fn len(&self) -> usize {
-        self.dims().into_iter().product::<usize>() as usize
-    }
-    pub(crate) fn mat_type(&self) -> Option<MatType> {
-        MatType::from_ptr(self.matvar_t)
-    }
-    pub(crate) fn as_ptr<S: Into<String>>(name: S, ptr: *mut ffi::matvar_t) -> Result<Self> {
-        Self::from_ptr(name, ptr).map(|mut mat| {
-            mat.as_ref = true;
-            mat
-        })
-    }
-    pub(crate) fn from_ptr<S: Into<String>>(name: S, ptr: *mut ffi::matvar_t) -> Result<Self> {
-        if let Some(MatType::STRUCT) = MatType::from_ptr(ptr) {
-            let rank = unsafe { (*ptr).rank as usize };
-            let mut dims: Vec<usize> = Vec::with_capacity(rank);
-            unsafe {
-                ptr::copy((*ptr).dims, dims.as_mut_ptr(), rank);
-                dims.set_len(rank);
-            };
-            let nel: usize = dims.iter().product();
-            let n = unsafe { ffi::Mat_VarGetNumberOfFields(ptr) } as usize;
-            // fields name
-            let field_names = unsafe {
-                from_raw_parts(ffi::Mat_VarGetStructFieldnames(ptr), n)
-                    .into_iter()
-                    .map(|&s| CStr::from_ptr(s).to_str())
-                    .collect::<std::result::Result<Vec<&str>, std::str::Utf8Error>>()?
-            };
-            // fields data pointer
-            let field_ptr =
-                unsafe { from_raw_parts((*ptr).data as *mut *mut ffi::matvar_t, n * nel) };
-            let mut fields: Vec<Mat> = Vec::new();
-            for (name, &ptr) in field_names.into_iter().cycle().zip(field_ptr.iter()) {
-                let mat = Mat::from_ptr(name, ptr)?;
-                fields.push(mat);
-            }
-            Ok(Mat {
-                name: name.into(),
-                matvar_t: ptr,
-                fields: Some(fields),
-                marker: PhantomData,
-                as_ref: false,
-            })
-        } else {
-            Ok(Mat {
-                name: name.into(),
-                matvar_t: ptr,
-                fields: None,
-                marker: PhantomData,
-                as_ref: false,
-            })
-        }
-    }
-    /// Returns the field `name` from a Matlab structure
-    pub fn field<S: Into<String>>(&self, name: S) -> Result<Vec<&Mat<'_>>> {
-        let fields = if let Some(MatType::STRUCT) = self.mat_type() {
-            self.fields.as_ref().unwrap()
-        } else {
-            return Err(MatioError::TypeMismatch(
-                self.name.clone(),
-                stringify!(MatType::STRUCT).to_string(),
-                stringify!(self.mat_type()).to_string(),
-            ));
-        };
-        let field_name: String = name.into();
-        let field_value: Vec<&Mat> = fields
-            .iter()
-            .filter(|field| field.name == field_name)
-            .collect();
-        if field_value.is_empty() {
-            Err(MatioError::FieldNotFound(field_name))
-        } else {
-            Ok(field_value)
-        }
     }
 }

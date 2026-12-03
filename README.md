@@ -1,27 +1,48 @@
-Rust wrapper to [MATLAB MAT file I/O library](https://github.com/tbeu/matio)
+MATLAB MAT-file I/O in pure Rust
 
+Reads and writes Level-5 MAT-files (MATLAB `-v6` and `-v7`): numeric, logical, char, cell,
+struct and sparse arrays, compressed or not, in either byte order. Text is written as UTF-16,
+like MATLAB does. v7.3 (HDF5) files are not supported.
 
-This crate provides bindings and wrappers for [MATIO](https://github.com/tbeu/matio):
-MATLAB MAT file I/O C library
+```rust
+use matio_rs::MatFile;
 
-# Dependencies
+MatFile::save("data.mat")?
+    .var("a", 1f64)?
+    .var("b", vec![1u16, 2, 3])?
+    .var("c", "qwerty")?;
 
-- cmake
-- zlib
+let a: f64 = MatFile::load("data.mat")?.var("a")?;
+```
 
-## Installing dependencies on Ubuntu/Debian
+The lower-level [`pure`](https://docs.rs/matio-rs/latest/matio_rs/pure/) module works with
+whole files in memory and supports serde (`serde` feature).
+
+# From 1.x
+
+Up to version 1.x, this crate wrapped the [MATIO](https://github.com/tbeu/matio) C library,
+which needed cmake, zlib and a C toolchain. Version 2 keeps the same `MatFile`, `Mat`,
+`MayBeFrom`, `MayBeInto` and `MatIO` API, without any C dependency. The main differences are:
+
+- variable and field names must be valid MATLAB names
+- the errors specific to the C library are gone from `MatioError`, which gains a `Pure`
+  variant for the errors of the pure-Rust backend
+- the `matio-rs-sys` crate is only used by the test suite, to cross-check the files written
+  in Rust against the C library
+
+# Development
+
+The tests build the matio C library (`matio-rs-sys`), which needs cmake and zlib:
 
 ```sh
 sudo apt install cmake zlib1g-dev
 ```
 
-## Installing dependencies on Windows
-
-Download and install [LLVM 15.0.7](https://github.com/llvm/llvm-project/releases/tag/llvmorg-15.0.7)
+On Windows, install [LLVM](https://github.com/llvm/llvm-project/releases), then
 
 ```powershell
 winget install cmake
 vcpkg install zlib
 ```
 
-Set environment variable ZLIB_LIB_DIR to `<vcpkg>\packages\zlib_x64-windows\lib`
+and set the environment variable ZLIB_LIB_DIR to `<vcpkg>\packages\zlib_x64-windows\lib`.

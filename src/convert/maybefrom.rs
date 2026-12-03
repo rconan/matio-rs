@@ -1,6 +1,7 @@
-use std::{ffi::CString, marker::PhantomData, ptr, vec};
-
-use crate::{Mat, MatArray, MatioError, Result};
+use crate::{
+    Mat, MatArray, MatioError, Result,
+    pure::{Numeric, Struct, Value},
+};
 
 /// Convert a Rust data type into a [Mat] variable
 pub trait MayBeFrom<T> {
@@ -9,71 +10,34 @@ pub trait MayBeFrom<T> {
         Self: Sized;
 }
 
+/// Rust types with a [Value] conversion
+macro_rules! from_value {
+    ( $( $(#[$attr:meta])* $t:ty ),+ $(,)? ) => {
+        $(
+        $(#[$attr])*
+        impl<'a> MayBeFrom<$t> for Mat<'a> {
+            fn maybe_from<S: Into<String>>(name: S, data: $t) -> Result<Self> {
+                Ok(Mat::new(name, data))
+            }
+        }
+        )+
+    };
+}
+
+/// Builds a numeric array
+fn numeric<'a, T>(name: String, dims: Vec<usize>, data: Vec<T>) -> Result<Mat<'a>>
+where
+    T: Copy,
+    crate::pure::Data: From<Vec<T>>,
+{
+    let value = Numeric::new(dims, data).map_err(|e| MatioError::from_pure(&name, e))?;
+    Ok(Mat::new(name, value))
+}
+
 macro_rules! maybe_from {
-    ( $( ($rs:ty,$mat_c:expr,$mat_t:expr) ),+ ) => {
+    ( $( $rs:ty ),+ ) => {
 	    $(
-
-            impl<'a> MayBeFrom<$rs> for Mat<'a> {
-                fn maybe_from<S: Into<String>>(name: S, data: $rs) -> Result<Self> {
-                    let c_name = CString::new(name.into())?;
-                    let mut dims = [1, 1];
-                    let matvar_t = unsafe {
-                        ffi::Mat_VarCreate(
-                            c_name.as_ptr(),
-                            $mat_c,
-                            $mat_t,
-                            2,
-                            dims.as_mut_ptr(),
-                            &data as *const _ as *mut std::ffi::c_void,
-                            0,
-                        )
-                    };
-                    if matvar_t.is_null() {
-                        Err(MatioError::MatVarCreate(
-                            c_name.to_str().unwrap().to_string(),
-                        ))
-                    } else {
-                        Mat::from_ptr(c_name.to_str().unwrap(), matvar_t)
-                    }
-                }
-            }
-
-            impl<'a> MayBeFrom<&[$rs]> for Mat<'a> {
-                fn maybe_from<S: Into<String>>(name: S, data: &[$rs]) -> Result<Self> {
-                    let c_name = CString::new(name.into())?;
-                    let mut dims = [1, data.len()];
-                    let matvar_t = unsafe {
-                        ffi::Mat_VarCreate(
-                            c_name.as_ptr(),
-                            $mat_c,
-                            $mat_t,
-                            2,
-                            dims.as_mut_ptr(),
-                            data.as_ptr() as *mut std::ffi::c_void,
-                            0,
-                        )
-                    };
-                    if matvar_t.is_null() {
-                        Err(MatioError::MatVarCreate(
-                            c_name.to_str().unwrap().to_string(),
-                        ))
-                    } else {
-                        Mat::from_ptr(c_name.to_str().unwrap(), matvar_t)
-                    }
-                }
-            }
-
-            impl<'a> MayBeFrom<Vec<$rs>> for Mat<'a> {
-                fn maybe_from<S: Into<String>>(name: S, data: Vec<$rs>) -> Result<Self> {
-                    MayBeFrom::<&[$rs]>::maybe_from(name, data.as_slice())
-                }
-            }
-
-            impl<'a> MayBeFrom<&Vec<$rs>> for Mat<'a> {
-                fn maybe_from<S: Into<String>>(name: S, data: &Vec<$rs>) -> Result<Self> {
-                    MayBeFrom::<&[$rs]>::maybe_from(name, data.as_slice())
-                }
-            }
+            from_value!($rs, &[$rs], Vec<$rs>, &Vec<$rs>);
 
             impl<'a> MayBeFrom<($rs,)> for Mat<'a> {
                 fn maybe_from<S: Into<String>>(name: S, data: ($rs,)) -> Result<Self> {
@@ -92,364 +56,127 @@ macro_rules! maybe_from {
             }
             impl<'a> MayBeFrom<($rs,$rs,$rs,$rs)> for Mat<'a> {
                 fn maybe_from<S: Into<String>>(name: S, data: ($rs,$rs,$rs,$rs)) -> Result<Self> {
-                   MayBeFrom::<Vec<$rs>>::maybe_from(name, vec![data.0,data.1,data.2,data.3])
+                    MayBeFrom::<Vec<$rs>>::maybe_from(name, vec![data.0,data.1,data.2,data.3])
                 }
             }
             impl<'a> MayBeFrom<($rs,$rs,$rs,$rs,$rs)> for Mat<'a> {
                 fn maybe_from<S: Into<String>>(name: S, data: ($rs,$rs,$rs,$rs,$rs)) -> Result<Self> {
-                   MayBeFrom::<Vec<$rs>>::maybe_from(name, vec![data.0,data.1,data.2,data.3,data.4])
+                    MayBeFrom::<Vec<$rs>>::maybe_from(name, vec![data.0,data.1,data.2,data.3,data.4])
                 }
             }
 
             impl<'a> MayBeFrom<MatArray<'a, $rs>> for Mat<'a> {
                 fn maybe_from<S: Into<String>>(name: S, mat_array: MatArray<'a, $rs>) -> Result<Self> {
-                    let c_name = CString::new(name.into())?;
-                    // let mut dims = [1, data.len() as u64];
-                    let matvar_t = unsafe {
-                        ffi::Mat_VarCreate(
-                            c_name.as_ptr(),
-                            $mat_c,
-                            $mat_t,
-                            mat_array.dims.len() as i32,
-                            mat_array.dims.as_ptr() as *mut _,
-                            mat_array.data.as_ptr() as *mut std::ffi::c_void,
-                            0,
-                        )
-                    };
-                    if matvar_t.is_null() {
-                        Err(MatioError::MatVarCreate(
-                            c_name.to_str().unwrap().to_string(),
-                        ))
-                    } else {
-                        Mat::from_ptr(c_name.to_str().unwrap(), matvar_t)
-                    }
+                    let dims = mat_array.dims.iter().map(|&d| d as usize).collect();
+                    numeric(name.into(), dims, mat_array.data.to_vec())
                 }
             }
 
+            /// a column vector
             #[cfg(feature = "nalgebra")]
             impl<'a> MayBeFrom<nalgebra::DVector<$rs>> for Mat<'a> {
-                fn maybe_from<S: Into<String>>(name: S, vector: nalgebra::DVector<$rs>) -> Result<Self>
-                where
-                    Self: Sized,
-                {
-                    <Mat<'a> as MayBeFrom<&nalgebra::DVector<$rs>>>::maybe_from(name, &vector)
+                fn maybe_from<S: Into<String>>(name: S, vector: nalgebra::DVector<$rs>) -> Result<Self> {
+                    MayBeFrom::<&nalgebra::DVector<$rs>>::maybe_from(name, &vector)
                 }
             }
+            /// a column vector
             #[cfg(feature = "nalgebra")]
             impl<'a> MayBeFrom<&nalgebra::DVector<$rs>> for Mat<'a> {
-                fn maybe_from<S: Into<String>>(name: S, vector: &nalgebra::DVector<$rs>) -> Result<Self>
-                where
-                    Self: Sized,
-                {
-                    let mut dims: [usize; 2] = [vector.len(), 1usize];
-                    let data = vector.as_slice();
-                    let c_name = CString::new(name.into())?;
-                    let matvar_t = unsafe {
-                        ffi::Mat_VarCreate(
-                            c_name.as_ptr(),
-                            $mat_c,
-                            $mat_t,
-                            2,
-                            dims.as_mut_ptr(),
-                            data.as_ptr() as *mut std::ffi::c_void,
-                            0,
-                        )
-                    };
-                    if matvar_t.is_null() {
-                        Err(MatioError::MatVarCreate(
-                            c_name.to_str().unwrap().to_string(),
-                        ))
-                    } else {
-                        Mat::from_ptr(c_name.to_str().unwrap(), matvar_t)
-                    }
+                fn maybe_from<S: Into<String>>(name: S, vector: &nalgebra::DVector<$rs>) -> Result<Self> {
+                    numeric(name.into(), vec![vector.len(), 1], vector.as_slice().to_vec())
                 }
             }
             #[cfg(feature = "nalgebra")]
             impl<'a> MayBeFrom<nalgebra::DMatrix<$rs>> for Mat<'a> {
-                fn maybe_from<S: Into<String>>(name: S, matrix: nalgebra::DMatrix<$rs>) -> Result<Self>
-                where
-                    Self: Sized,
-                {
-                    <Mat<'a> as MayBeFrom<&nalgebra::DMatrix<$rs>>>::maybe_from(name, &matrix)
+                fn maybe_from<S: Into<String>>(name: S, matrix: nalgebra::DMatrix<$rs>) -> Result<Self> {
+                    Ok(Mat::new(name, &matrix))
                 }
             }
             #[cfg(feature = "nalgebra")]
-            impl<'a> MayBeFrom<&nalgebra::DMatrix<$rs>> for Mat<'a> {
-                fn maybe_from<S: Into<String>>(name: S, matrix: &nalgebra::DMatrix<$rs>) -> Result<Self>
-                where
-                    Self: Sized,
-                {
-                    let mut dims: [usize; 2] = [matrix.nrows(), matrix.ncols()];
-                    let data = matrix.as_slice();
-                    let c_name = CString::new(name.into())?;
-                    let matvar_t = unsafe {
-                        ffi::Mat_VarCreate(
-                            c_name.as_ptr(),
-                            $mat_c,
-                            $mat_t,
-                            2,
-                            dims.as_mut_ptr(),
-                            data.as_ptr() as *mut std::ffi::c_void,
-                            0,
-                        )
-                    };
-                    if matvar_t.is_null() {
-                        Err(MatioError::MatVarCreate(
-                            c_name.to_str().unwrap().to_string(),
-                        ))
-                    } else {
-                        Mat::from_ptr(c_name.to_str().unwrap(), matvar_t)
-                    }
-                }
-            }
+            from_value!(&nalgebra::DMatrix<$rs>);
 
             #[cfg(feature = "faer")]
-            impl<'a> MayBeFrom<faer::mat::MatRef<'a,$rs>> for Mat<'a> {
-                fn maybe_from<S: Into<String>>(name: S, matrix: faer::mat::MatRef<'a,$rs>) -> Result<Self>
-                where
-                    Self: Sized,
-                {
-                    let mut dims: [usize; 2] = [matrix.nrows(), matrix.ncols()];
-                    let data: Vec<_> = matrix
-                        .col_iter()
-                        .map(|c| c.iter().cloned().collect::<Vec<$rs>>())
+            impl<'a> MayBeFrom<faer::mat::MatRef<'a, $rs>> for Mat<'a> {
+                fn maybe_from<S: Into<String>>(name: S, matrix: faer::mat::MatRef<'a, $rs>) -> Result<Self> {
+                    let data = (0..matrix.ncols())
+                        .flat_map(|j| (0..matrix.nrows()).map(move |i| matrix[(i, j)]))
                         .collect();
-                    let c_name = CString::new(name.into())?;
-                    let matvar_t = unsafe {
-                        ffi::Mat_VarCreate(
-                            c_name.as_ptr(),
-                            $mat_c,
-                            $mat_t,
-                            2,
-                            dims.as_mut_ptr(),
-                            data.as_ptr() as *mut std::ffi::c_void,
-                            0,
-                        )
-                    };
-                    if matvar_t.is_null() {
-                        Err(MatioError::MatVarCreate(
-                            c_name.to_str().unwrap().to_string(),
-                        ))
-                    } else {
-                        Mat::from_ptr(c_name.to_str().unwrap(), matvar_t)
-                    }
+                    numeric(name.into(), vec![matrix.nrows(), matrix.ncols()], data)
                 }
             }
             #[cfg(feature = "faer")]
-            impl<'a> MayBeFrom<&faer::mat::Mat<$rs>> for Mat<'a> {
-                fn maybe_from<S: Into<String>>(name: S, matrix: &faer::mat::Mat<$rs>) -> Result<Self>
-                where
-                    Self: Sized,
-                {
-                    let mut dims: [usize; 2] = [matrix.nrows(), matrix.ncols()];
-                    let data: Vec<_> = matrix
-                        .col_iter()
-                        .flat_map(|c| c.iter().cloned().collect::<Vec<$rs>>())
-                        .collect();
-                    let c_name = CString::new(name.into())?;
-                    let matvar_t = unsafe {
-                        ffi::Mat_VarCreate(
-                            c_name.as_ptr(),
-                            $mat_c,
-                            $mat_t,
-                            2,
-                            dims.as_mut_ptr(),
-                            data.as_ptr() as *mut std::ffi::c_void,
-                            0,
-                        )
-                    };
-                    if matvar_t.is_null() {
-                        Err(MatioError::MatVarCreate(
-                            c_name.to_str().unwrap().to_string(),
-                        ))
-                    } else {
-                        Mat::from_ptr(c_name.to_str().unwrap(), matvar_t)
-                    }
-                }
-            }
-
+            from_value!(&faer::mat::Mat<$rs>);
 		)+
     };
 }
 
-maybe_from! {
-    (f64,ffi::matio_classes_MAT_C_DOUBLE,ffi::matio_types_MAT_T_DOUBLE),
-    (f32,ffi::matio_classes_MAT_C_SINGLE,ffi::matio_types_MAT_T_SINGLE),
-    (i8,ffi::matio_classes_MAT_C_INT8,ffi::matio_types_MAT_T_INT8),
-    (i16,ffi::matio_classes_MAT_C_INT16,ffi::matio_types_MAT_T_INT16),
-    (i32,ffi::matio_classes_MAT_C_INT32,ffi::matio_types_MAT_T_INT32),
-    (i64,ffi::matio_classes_MAT_C_INT64,ffi::matio_types_MAT_T_INT64),
-    (u8,ffi::matio_classes_MAT_C_UINT8,ffi::matio_types_MAT_T_UINT8),
-    (u16,ffi::matio_classes_MAT_C_UINT16,ffi::matio_types_MAT_T_UINT16),
-    (u32,ffi::matio_classes_MAT_C_UINT32,ffi::matio_types_MAT_T_UINT32),
-    (u64,ffi::matio_classes_MAT_C_UINT64,ffi::matio_types_MAT_T_UINT64)
+maybe_from! { f64, f32, i8, i16, i32, i64, u8, u16, u32, u64 }
+
+from_value! {
+    bool, &[bool], Vec<bool>,
+    &str, String, &String,
+    &[&str], Vec<&str>, Vec<String>, &[String],
+    Value,
+    crate::pure::Sparse,
 }
 
+impl<'a> MayBeFrom<&Vec<&str>> for Mat<'a> {
+    fn maybe_from<S: Into<String>>(name: S, data: &Vec<&str>) -> Result<Self> {
+        Ok(Mat::new(name, data.as_slice()))
+    }
+}
+impl<'a> MayBeFrom<&Vec<String>> for Mat<'a> {
+    fn maybe_from<S: Into<String>>(name: S, data: &Vec<String>) -> Result<Self> {
+        Ok(Mat::new(name, data.as_slice()))
+    }
+}
+impl<'a> MayBeFrom<Vec<&String>> for Mat<'a> {
+    fn maybe_from<S: Into<String>>(name: S, data: Vec<&String>) -> Result<Self> {
+        let data: Vec<&str> = data.iter().map(|s| s.as_str()).collect();
+        Ok(Mat::new(name, data))
+    }
+}
+
+/// A 1x1 structure, one [Mat] per field
 impl<'a> MayBeFrom<Vec<Mat<'a>>> for Mat<'a> {
     fn maybe_from<S: Into<String>>(name: S, fields: Vec<Mat<'a>>) -> Result<Self> {
         let fields: VecArray = fields.into_iter().map(|mat| vec![mat]).collect();
-        <Mat<'a> as MayBeFrom<Vec<Vec<Mat<'a>>>>>::maybe_from(name, fields)
+        <Mat<'a> as MayBeFrom<VecArray<'a>>>::maybe_from(name, fields)
     }
 }
+/// A 1xN structure array: one vector of N [Mat]s per field
 type VecArray<'a> = Vec<Vec<Mat<'a>>>;
 impl<'a> MayBeFrom<VecArray<'a>> for Mat<'a> {
     fn maybe_from<S: Into<String>>(name: S, fields: VecArray<'a>) -> Result<Self> {
-        let c_name = CString::new(name.into())?;
-        let mut dims = [1usize, fields[0].len()];
-        let matvar_t = unsafe {
-            ffi::Mat_VarCreateStruct(c_name.as_ptr(), 2, dims.as_mut_ptr(), ptr::null_mut(), 0)
-        };
-        if matvar_t.is_null() {
-            return Err(MatioError::MatVarCreate(
-                c_name.to_str().unwrap().to_string(),
-            ));
+        let name = name.into();
+        let nel = fields.first().ok_or(MatioError::NoFields)?.len();
+        if fields.iter().any(|f| f.len() != nel) {
+            return Err(MatioError::FieldSize(fields.iter().map(Vec::len).collect()));
         }
-        for field_array in &fields {
-            let c_name = CString::new(field_array[0].name.as_str())?;
-            unsafe {
-                ffi::Mat_VarAddStructField(matvar_t, c_name.as_ptr());
-            }
-            for (index, field) in field_array.iter().enumerate() {
-                let ptr = field.matvar_t as *mut ffi::matvar_t;
-                unsafe {
-                    ffi::Mat_VarSetStructFieldByName(matvar_t, c_name.as_ptr(), index, ptr);
-                }
-            }
+        let names: Vec<String> = fields
+            .iter()
+            .map(|f| f.first().map(|m| m.name.clone()).unwrap_or_default())
+            .collect();
+        // element-major, like MATLAB
+        let mut columns: Vec<_> = fields.into_iter().map(Vec::into_iter).collect();
+        let mut values: Vec<Value> = Vec::with_capacity(nel * columns.len());
+        for _ in 0..nel {
+            values.extend(columns.iter_mut().map(|c| c.next().unwrap().into_value()));
         }
-
-        Ok(Mat {
-            name: c_name.to_str().unwrap().to_string(),
-            matvar_t,
-            fields: Some(fields.into_iter().flatten().collect()),
-            marker: PhantomData,
-            as_ref: false,
-        })
+        // checks the field names
+        let value = Struct::array(vec![1, nel], names, values)
+            .map_err(|e| MatioError::from_pure(&name, e))?;
+        Ok(Mat::new(name, value))
     }
 }
 
 type MatIterator<'a> = Vec<Box<dyn Iterator<Item = Mat<'a>>>>;
 impl<'a> MayBeFrom<MatIterator<'a>> for Mat<'a> {
     fn maybe_from<S: Into<String>>(name: S, field_iter: MatIterator<'a>) -> Result<Self> {
-        let fields: Vec<Vec<Mat<'a>>> = field_iter
+        let fields: VecArray = field_iter
             .into_iter()
             .map(|f| f.collect::<Vec<_>>())
             .collect();
-        <Mat<'a> as MayBeFrom<Vec<Vec<Mat<'a>>>>>::maybe_from(name, fields)
-    }
-}
-
-/// Creates a MATLAB char row vector holding `s` as UTF-16 code units (`miUTF16`), like MATLAB does
-///
-/// MATLAB reads `miUINT16` char data as legacy 8-bit text, so `MAT_T_UTF16` is required.
-///
-/// matio copies the data, so the temporary UTF-16 buffer can be dropped afterwards.
-fn char_matvar(name: *const std::ffi::c_char, s: &str) -> *mut ffi::matvar_t {
-    let mut units: Vec<u16> = s.encode_utf16().collect();
-    let mut dims = [1, units.len()];
-    unsafe {
-        ffi::Mat_VarCreate(
-            name,
-            ffi::matio_classes_MAT_C_CHAR,
-            ffi::matio_types_MAT_T_UTF16,
-            2,
-            dims.as_mut_ptr(),
-            units.as_mut_ptr() as *mut std::ffi::c_void,
-            0,
-        )
-    }
-}
-
-impl<'a> MayBeFrom<&str> for Mat<'a> {
-    fn maybe_from<S: Into<String>>(name: S, data: &str) -> Result<Self> {
-        let c_name = CString::new(name.into())?;
-        let matvar_t = char_matvar(c_name.as_ptr(), data);
-        if matvar_t.is_null() {
-            Err(MatioError::MatVarCreate(
-                c_name.to_str().unwrap().to_string(),
-            ))
-        } else {
-            Mat::from_ptr(c_name.to_str().unwrap(), matvar_t)
-        }
-    }
-}
-
-impl<'a> MayBeFrom<String> for Mat<'a> {
-    fn maybe_from<S: Into<String>>(name: S, data: String) -> Result<Self> {
-        <Mat<'a> as MayBeFrom<&str>>::maybe_from(name, data.as_str())
-    }
-}
-
-impl<'a> MayBeFrom<&String> for Mat<'a> {
-    fn maybe_from<S: Into<String>>(name: S, data: &String) -> Result<Self> {
-        <Mat<'a> as MayBeFrom<&str>>::maybe_from(name, data.as_str())
-    }
-}
-
-impl<'a> MayBeFrom<&[&str]> for Mat<'a> {
-    fn maybe_from<S: Into<String>>(name: S, data: &[&str]) -> Result<Self> {
-        let c_name = CString::new(name.into())?;
-        let mut dims = [1, data.len()];
-        let matcell_t = unsafe {
-            ffi::Mat_VarCreate(
-                c_name.as_ptr(),
-                ffi::matio_classes_MAT_C_CELL,
-                ffi::matio_types_MAT_T_CELL,
-                2,
-                dims.as_mut_ptr(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if matcell_t.is_null() {
-            return Err(MatioError::MatVarCreate(
-                c_name.to_str().unwrap().to_string(),
-            ));
-        }
-        for (i, s) in data.iter().enumerate() {
-            let matvar_t = char_matvar(ptr::null(), s);
-            if matvar_t.is_null() {
-                unsafe { ffi::Mat_VarFree(matcell_t) };
-                return Err(MatioError::MatVarCreate(format!(
-                    "{}[{i}]",
-                    c_name.to_str().unwrap()
-                )));
-            }
-            unsafe { ffi::Mat_VarSetCell(matcell_t, i as i32, matvar_t) };
-        }
-        Mat::from_ptr(c_name.to_str().unwrap(), matcell_t)
-    }
-}
-impl<'a> MayBeFrom<Vec<&str>> for Mat<'a> {
-    fn maybe_from<S: Into<String>>(name: S, data: Vec<&str>) -> Result<Self>
-    where
-        Self: Sized,
-    {
-        <Mat<'a> as MayBeFrom<&[&str]>>::maybe_from(name, data.as_slice())
-    }
-}
-impl<'a> MayBeFrom<Vec<String>> for Mat<'a> {
-    fn maybe_from<S: Into<String>>(name: S, data: Vec<String>) -> Result<Self>
-    where
-        Self: Sized,
-    {
-        let data: Vec<_> = data.iter().map(|s| s.as_str()).collect();
-        <Mat<'a> as MayBeFrom<&[&str]>>::maybe_from(name, data.as_slice())
-    }
-}
-impl<'a> MayBeFrom<Vec<&String>> for Mat<'a> {
-    fn maybe_from<S: Into<String>>(name: S, data: Vec<&String>) -> Result<Self>
-    where
-        Self: Sized,
-    {
-        let data: Vec<_> = data.iter().map(|s| s.as_str()).collect();
-        <Mat<'a> as MayBeFrom<Vec<&str>>>::maybe_from(name, data)
-    }
-}
-impl<'a> MayBeFrom<&Vec<&str>> for Mat<'a> {
-    fn maybe_from<S: Into<String>>(name: S, data: &Vec<&str>) -> Result<Self>
-    where
-        Self: Sized,
-    {
-        <Mat<'a> as MayBeFrom<&[&str]>>::maybe_from(name, data)
+        <Mat<'a> as MayBeFrom<VecArray<'a>>>::maybe_from(name, fields)
     }
 }

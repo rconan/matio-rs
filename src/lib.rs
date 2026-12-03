@@ -1,8 +1,11 @@
 /*!
-# Rust bindings and wrappers for [MATIO](https://github.com/tbeu/matio)
+# MATLAB MAT-file I/O in pure Rust
 
-This crate provides bindings and wrappers for [MATIO](https://github.com/tbeu/matio):
-MATLAB MAT file I/O C library
+Reads and writes Level-5 MAT-files (MATLAB `-v6` and `-v7`) without any C dependency.
+
+Up to version 1.x, this crate wrapped the [MATIO](https://github.com/tbeu/matio) C library.
+The same [MatFile] API is now implemented on top of the [pure] module, which also offers a
+lower-level API built around [pure::Value] (with serde support under the `serde` feature).
 
 ## Examples
 
@@ -130,29 +133,29 @@ MatFile::save(&file)?
 use matio_rs::MatFile;
 # use tempfile::NamedTempFile;
 # let file = NamedTempFile::new().unwrap();
+# #[cfg(feature = "nalgebra")] {
 let na_v = nalgebra::DVector::from_iterator(5, 0..5);
 MatFile::save(&file).unwrap().var("na_v", &na_v).unwrap();
 let v: nalgebra::DMatrix<i32> = MatFile::load(file).unwrap().var("na_v").unwrap();
+# }
 ```
 ```
 use matio_rs::MatFile;
 # use tempfile::NamedTempFile;
 # let file = NamedTempFile::new().unwrap();
+# #[cfg(feature = "nalgebra")] {
 let na_m = nalgebra::DMatrix::from_iterator(3, 2, 0..6);
 MatFile::save(&file).unwrap().var("na_m", &na_m).unwrap();
 let m: nalgebra::DMatrix<i32> = MatFile::load(file).unwrap().var("na_m").unwrap();
+# }
 ```
 */
 
-use std::{io, string::FromUtf8Error};
+use std::io;
 use thiserror::Error;
 
-// mod builder;
-// pub use builder::Builder;
 mod matfile;
 pub use matfile::{MatFile, MatFileRead, MatFileWrite};
-mod datatype;
-pub(crate) use datatype::{DataType, MatType};
 mod mat;
 pub use mat::Mat;
 mod convert;
@@ -160,38 +163,58 @@ pub use convert::{MayBeFrom, MayBeInto};
 pub use derive::MatIO;
 mod mat_array;
 pub use mat_array::MatArray;
-#[cfg(feature = "pure")]
 pub mod pure;
 
 #[derive(Error, Debug)]
 pub enum MatioError {
-    #[error("mat file does not exists")]
+    #[error("mat file I/O failed")]
     NoFile(#[from] io::Error),
-    #[error("opening mat file {0} failed")]
-    MatOpen(String),
-    #[error("mat file name can't be processed")]
-    MatName(#[from] std::ffi::NulError),
     #[error("reading mat var {0} failed")]
     MatVarRead(String),
-    #[error("creating mat var {0} failed")]
-    MatVarCreate(String),
-    #[error("Rust ({0}) and Matlab ({1}) types do not match")]
-    MatType(String, String),
     #[error("structure fields missing")]
     NoFields,
     #[error("structure fields have different sizes {0:?}")]
     FieldSize(Vec<usize>),
     #[error("Matlab var. {0}: expected Matlab type {1} found {2}")]
     TypeMismatch(String, String, String),
-    #[error("Matlab var. {0}: cannot convert a Matlab array of length {0} into a Rust scalar")]
+    #[error("Matlab var. {0}: cannot convert a Matlab array of length {1} into a Rust scalar")]
     Scalar(String, usize),
-    #[error("Field name cannot be converted to &str")]
-    FieldName(#[from] std::str::Utf8Error),
     #[error("Field {0} not found")]
     FieldNotFound(String),
     #[error("expected rank 2, found {0}")]
     Rank(usize),
-    #[error("failed to convert Matlab char array to String")]
-    CharConversion(#[from] FromUtf8Error),
+    #[error("variables can't be read from a mat file opened for writing")]
+    WriteOnly,
+    #[error("variables can't be written to a mat file opened for reading")]
+    ReadOnly,
+    #[error("Matlab var. {0}")]
+    Var(String, #[source] pure::Error),
+    #[error(transparent)]
+    Pure(pure::Error),
 }
 pub type Result<T> = std::result::Result<T, MatioError>;
+
+impl From<pure::Error> for MatioError {
+    fn from(e: pure::Error) -> Self {
+        match e {
+            pure::Error::Io(e) => Self::NoFile(e),
+            pure::Error::NotFound(name) => Self::MatVarRead(name),
+            pure::Error::Variable { name, source } => Self::from_pure(&name, *source),
+            e => Self::Pure(e),
+        }
+    }
+}
+impl MatioError {
+    /// Maps an error of the pure-Rust API about the variable `name`
+    pub(crate) fn from_pure(name: &str, e: pure::Error) -> Self {
+        use pure::Error as E;
+        match e {
+            E::TypeMismatch { expected, found } => Self::TypeMismatch(name.into(), expected, found),
+            E::Scalar(n) => Self::Scalar(name.into(), n),
+            E::Rank(r) => Self::Rank(r),
+            E::FieldNotFound(f) => Self::FieldNotFound(f),
+            E::Io(e) => Self::NoFile(e),
+            e => Self::Var(name.into(), e),
+        }
+    }
+}

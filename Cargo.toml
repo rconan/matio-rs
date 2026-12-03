@@ -1,26 +1,26 @@
 [package]
 name = "matio-rs"
-version = "1.6.5"
+version = "2.0.0"
 edition = "2024"
 authors = ["Rod Conan <rconan@gmto.org>"]
 license = "MIT"
-description = "Rust wrapper to MATLAB MAT file I/O library"
+description = "Pure-Rust MATLAB MAT-file reader and writer"
 repository = "https://github.com/rconan/matio-rs"
 documentation = "https://docs.rs/matio-rs"
 readme = "README.md"
-categories = ["api-bindings", "mathematics", "science"]
+categories = ["encoding", "mathematics", "science"]
 
 [dependencies]
-ffi = { version = "0.2.7", path = "sys", package = "matio-rs-sys" }
-paste = "1.0.15"
 thiserror = "2.0.18"
 derive = { version = "0.1.0", path = "derive", package = "matio-rs_derive" }
 nalgebra = { version = "0.34", optional = true }
 faer = { version = "0.24.0", optional = true }
-flate2 = { version = "1.1", optional = true }
+flate2 = "1.1"
 serde = { version = "1.0.228", optional = true }
 
 [dev-dependencies]
+# the matio C library, to cross-check the files written in Rust
+ffi = { version = "0.2.7", path = "sys", package = "matio-rs-sys" }
 anyhow = "1.0.102"
 bincode = {version = "2.0.1", features = ["serde"]}
 serde = { version = "1.0.228", features = ["derive"] }
@@ -29,10 +29,8 @@ tempfile = "3.27.0"
 [features]
 faer = ["dep:faer"]
 nalgebra = ["dep:nalgebra"]
-# experimental pure-Rust MAT-file reader
-pure = ["dep:flate2"]
-# serde support for the pure-Rust reader and writer
-serde = ["pure", "dep:serde"]
+# serde support
+serde = ["dep:serde"]
 
 [package.metadata.docs.rs]
 all-features = true
