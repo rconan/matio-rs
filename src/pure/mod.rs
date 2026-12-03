@@ -52,8 +52,12 @@ mod convert;
 mod parse;
 mod value;
 mod write;
+#[cfg(feature = "serde")]
+mod serde_value;
 
 pub use value::{Cell, Char, Class, Data, Numeric, Struct, Value};
+#[cfg(feature = "serde")]
+pub use serde_value::{from_value, to_value};
 
 use std::{
     io::{BufWriter, Read, Write},
@@ -98,6 +102,8 @@ pub enum Error {
     InvalidName(String),
     #[error("{0} is too large for a Level-5 MAT-file")]
     TooLarge(usize),
+    #[error("{0}")]
+    Serde(String),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -227,5 +233,85 @@ impl MatFile {
         let mut bytes = Vec::new();
         self.write_to(&mut bytes)?;
         Ok(bytes)
+    }
+}
+
+/// serde support (`serde` feature): see [to_value] for the Rust ↔ MATLAB mapping
+#[cfg(feature = "serde")]
+impl MatFile {
+    /// Sets the variable `name` to a serializable Rust value
+    pub fn serialize<N, T>(&mut self, name: N, value: &T) -> Result<&mut Self>
+    where
+        N: Into<String>,
+        T: serde::Serialize + ?Sized,
+    {
+        self.insert(name, to_value(value)?)
+    }
+    /// Deserializes the variable `name` into a Rust value
+    pub fn deserialize<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T> {
+        let value = self
+            .get(name)
+            .ok_or_else(|| Error::NotFound(name.into()))?;
+        from_value(value.clone()).map_err(|e| Error::Variable {
+            name: name.into(),
+            source: Box::new(e),
+        })
+    }
+    /// Creates a MAT-file with one variable per field of a serializable struct (or map)
+    ///
+    /// ```
+    /// use matio_rs::pure::MatFile;
+    /// use serde::{Deserialize, Serialize};
+    /// # let file = tempfile::NamedTempFile::new().unwrap();
+    ///
+    /// #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    /// struct Point {
+    ///     x: f64,
+    ///     y: f64,
+    /// }
+    /// #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    /// struct Run {
+    ///     time: Vec<f64>,   // 1x3 double
+    ///     label: String,    // char
+    ///     path: Vec<Point>, // 1x2 struct array with fields x and y
+    /// }
+    ///
+    /// let run = Run {
+    ///     time: vec![0., 0.1, 0.2],
+    ///     label: "first".into(),
+    ///     path: vec![Point { x: 0., y: 0. }, Point { x: 1., y: 2. }],
+    /// };
+    /// MatFile::from_serde(&run)?.save(&file)?;
+    ///
+    /// let back: Run = MatFile::load(&file)?.to_serde()?;
+    /// assert_eq!(back, run);
+    /// # Ok::<(), matio_rs::pure::Error>(())
+    /// ```
+    pub fn from_serde<T: serde::Serialize + ?Sized>(value: &T) -> Result<Self> {
+        match to_value(value)? {
+            Value::Struct(s) if s.dims() == [1, 1] => {
+                let mut file = Self::new();
+                for (name, value) in s.fields.into_iter().zip(s.values) {
+                    file.insert(name, value)?;
+                }
+                Ok(file)
+            }
+            v => Err(Error::TypeMismatch {
+                expected: "a struct or a map".into(),
+                found: v.class().to_string(),
+            }),
+        }
+    }
+    /// Deserializes the variables of the MAT-file into the fields of a Rust struct (or map)
+    ///
+    /// Variables without a matching field are ignored, unless the struct is marked
+    /// `#[serde(deny_unknown_fields)]`.
+    pub fn to_serde<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        let (fields, values) = self.vars.iter().cloned().unzip();
+        from_value(Value::Struct(Struct {
+            dims: vec![1, 1],
+            fields,
+            values,
+        }))
     }
 }
