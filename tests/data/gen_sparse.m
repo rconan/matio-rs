@@ -14,3 +14,4 @@ for k = 1:numel(names)
 end
 save('matlab_sparse.mat', '-regexp', '^sp_', '-v7');
 save('matlab_sparse_v6.mat', '-regexp', '^sp_', '-v6');
+save('matlab_sparse_v73.mat', '-regexp', '^sp_', '-v7.3');

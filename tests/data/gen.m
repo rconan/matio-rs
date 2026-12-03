@@ -21,4 +21,4 @@ sp = sparse([1 0; 0 2]);
 fh = @sin;
 save('matlab_v7.mat', 'd','v','m','a3','s1','i8','u64','small','z','b','str','utf','chm','c','e','st','sa','sp','fh', '-v7');
 save('matlab_v6.mat', 'd','v','m','a3','s1','i8','u64','small','z','b','str','utf','chm','c','e','st','sa','sp', '-v6');
-save('matlab_v73.mat', 'd', '-v7.3');
+save('matlab_v73.mat', 'd','v','m','a3','s1','i8','u64','small','z','b','str','utf','chm','c','e','st','sa','sp','fh', '-v7.3');
