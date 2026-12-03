@@ -18,6 +18,7 @@ derive = { version = "0.1.0", path = "derive", package = "matio-rs_derive" }
 nalgebra = { version = "0.34", optional = true }
 faer = { version = "0.24.0", optional = true }
 flate2 = { version = "1.1", optional = true }
+serde = { version = "1.0.228", optional = true }
 
 [dev-dependencies]
 anyhow = "1.0.102"
@@ -30,6 +31,8 @@ faer = ["dep:faer"]
 nalgebra = ["dep:nalgebra"]
 # experimental pure-Rust MAT-file reader
 pure = ["dep:flate2"]
+# serde support for the pure-Rust reader and writer
+serde = ["pure", "dep:serde"]
 
 [package.metadata.docs.rs]
 all-features = true
