@@ -36,6 +36,37 @@ fn test_cell_string() {
 }
 
 #[test]
+fn test_string_non_ascii() {
+    let path = root();
+    let mat_file = MatFile::save(&path).unwrap();
+    mat_file.var("a", "héllo € 🦀").unwrap();
+    mat_file.var("b", vec!["ça", "va", "très bien"]).unwrap();
+    mat_file.var("e", "").unwrap();
+    let mat_file = MatFile::load(&path).unwrap();
+    let a: String = mat_file.var("a").unwrap();
+    assert_eq!(a, "héllo € 🦀");
+    let b: Vec<String> = mat_file.var("b").unwrap();
+    assert_eq!(b, ["ça", "va", "très bien"]);
+    let e: String = mat_file.var("e").unwrap();
+    assert_eq!(e, "");
+}
+
+/// Char data saved by MATLAB (UTF-16 in -v7, 8-bit in -v6)
+#[test]
+fn test_matlab_chars() {
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+    for (file, utf) in [("matlab_v7.mat", "héllo €"), ("matlab_v6.mat", "héllo ")] {
+        let mat_file = MatFile::load(format!("{data}/{file}")).unwrap();
+        let s: String = mat_file.var("str").unwrap();
+        assert_eq!(s, "qwerty", "{file}");
+        let u: String = mat_file.var("utf").unwrap();
+        assert!(u.starts_with(utf), "{file}: {u}");
+        let c: Vec<String> = mat_file.var("c").unwrap();
+        assert_eq!(c, ["cogito", "ergo sum"], "{file}");
+    }
+}
+
+#[test]
 fn test_read_write_scalar() {
     let path = root();
     let mat_file = MatFile::save(&path).unwrap();
