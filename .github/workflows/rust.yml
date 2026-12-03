@@ -15,6 +15,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
 
@@ -32,8 +33,18 @@ jobs:
         .\vcpkg\vcpkg.exe install zlib:x64-windows-static
         $libDir = "${{ github.workspace }}\vcpkg\installed\x64-windows-static\lib"
         $dbgDir = "${{ github.workspace }}\vcpkg\installed\x64-windows-static\debug\lib"
-        Copy-Item "$libDir\zs.lib" "$libDir\z.lib"
-        Copy-Item "$dbgDir\zsd.lib" "$dbgDir\z.lib"
+        # the static library name changes across zlib releases (zlib.lib, zlibstatic.lib,
+        # zs.lib, ...): link whichever one vcpkg built as z.lib
+        foreach ($dir in @($libDir, $dbgDir)) {
+          Get-ChildItem $dir -Filter *.lib | ForEach-Object { Write-Host "${dir}: $($_.Name)" }
+          if (-not (Test-Path "$dir\z.lib")) {
+            $lib = Get-ChildItem $dir -Filter *.lib |
+              Where-Object { $_.Name -match '^(zs|zsd|zlibstatic|zlibstaticd|zlib|zlibd|zd)\.lib$' } |
+              Select-Object -First 1
+            if (-not $lib) { throw "no static zlib library found in $dir" }
+            Copy-Item $lib.FullName "$dir\z.lib"
+          }
+        }
         $includeDir = "${{ github.workspace }}\vcpkg\installed\x64-windows-static\include"
         echo "ZLIB_LIB_DIR=$libDir" >> $env:GITHUB_ENV
         echo "ZLIB_INCLUDE_DIR=$includeDir" >> $env:GITHUB_ENV
