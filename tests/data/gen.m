@@ -1,0 +1,24 @@
+d = pi;
+v = [3 1 4 1 6];
+m = reshape(1:6, 2, 3);
+a3 = reshape(int32(0:23), 3, 4, 2);
+s1 = single(2.5);
+i8 = int8([-1 2 -3]);
+u64 = uint64([0 18446744073709551615]);
+small = [1 2 3];          % stored as miUINT8 by MATLAB
+z = [1+2i, 3-4i];
+b = logical([1 0 1]);
+str = 'qwerty';
+utf = 'héllo €';
+chm = ['abc'; 'def'];
+c = {'cogito', 'ergo sum'};
+e = [];
+st.fa = 123;
+st.fb = int32([0 1 2 3 4]);
+st.nested.x = 'deep';
+sa = struct('k', {1, 2, 3});
+sp = sparse([1 0; 0 2]);
+fh = @sin;
+save('matlab_v7.mat', 'd','v','m','a3','s1','i8','u64','small','z','b','str','utf','chm','c','e','st','sa','sp','fh', '-v7');
+save('matlab_v6.mat', 'd','v','m','a3','s1','i8','u64','small','z','b','str','utf','chm','c','e','st','sa','sp', '-v6');
+save('matlab_v73.mat', 'd', '-v7.3');

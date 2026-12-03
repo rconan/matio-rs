@@ -160,6 +160,8 @@ pub use convert::{MayBeFrom, MayBeInto};
 pub use derive::MatIO;
 mod mat_array;
 pub use mat_array::MatArray;
+#[cfg(feature = "pure")]
+pub mod pure;
 
 #[derive(Error, Debug)]
 pub enum MatioError {
