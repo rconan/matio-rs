@@ -124,7 +124,8 @@ mod matio {
 
     /// A copy of a matio variable
     pub struct Var {
-        pub class: u32,
+        /// bindgen's type for C enums: `u32` on Linux, `i32` with MSVC
+        pub class: ffi::matio_classes,
         pub dims: Vec<usize>,
         pub bytes: Vec<u8>,
     }
