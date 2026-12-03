@@ -19,9 +19,10 @@
 //! as `None`, so `Some(vec![])` round-trips as `None`. Use [Sparse](super::Sparse) through
 //! [Value] to keep a sparse array sparse. MATLAB `string` arrays deserialize like char
 //! arrays (into `String`, `Vec<String>`, ...), with `<missing>` as `None`; strings are
-//! serialized as char arrays.
+//! serialized as char arrays. A table deserializes as a sequence of rows (`Vec<Row>`, each
+//! row a struct of the columns' values) or as a struct or map of its columns.
 
-use super::value::{Cell, Char, Data, Numeric, StringArray, Struct, Value};
+use super::value::{Cell, Char, Data, Numeric, StringArray, Struct, Table, Value};
 use super::{Error, Result};
 use serde::{
     de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, Visitor},
@@ -535,7 +536,82 @@ fn elements(value: Value) -> Result<Vec<Value>> {
                 })
             })
             .collect()),
+        Value::Table(t) => table_rows(t),
         v @ Value::Unsupported { .. } => Err(mismatch("an array", &v)),
+    }
+}
+
+/// Row `i` of a table column with `nrows` rows
+fn column_row(column: &Value, i: usize, nrows: usize) -> Result<Value> {
+    let width = column.len() / nrows.max(1);
+    // the elements of row i, column-major: i, i + nrows, ...
+    let pick = |n: usize| (0..width).map(move |j| i + j * n);
+    Ok(match column {
+        Value::Numeric(n) => {
+            let take = |d: &Data| -> Data {
+                macro_rules! rows {
+                    ($($v:ident),+) => {
+                        match d { $(Data::$v(x) => Data::$v(pick(nrows).map(|k| x[k]).collect()),)+ }
+                    };
+                }
+                rows!(
+                    Double, Single, Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64
+                )
+            };
+            Value::Numeric(Numeric {
+                dims: vec![1, width],
+                real: take(&n.real),
+                imag: n.imag.as_ref().map(take),
+                logical: n.logical,
+            })
+        }
+        Value::Char(c) => Value::Char(Char {
+            dims: vec![1, width],
+            chars: pick(nrows).map(|k| c.chars[k]).collect(),
+        }),
+        Value::Cell(c) if width == 1 => c.cells[i].clone(),
+        Value::Cell(c) => Value::Cell(Cell {
+            dims: vec![1, width],
+            cells: pick(nrows).map(|k| c.cells[k].clone()).collect(),
+        }),
+        Value::String(s) => Value::String(StringArray {
+            dims: vec![1, width],
+            strings: pick(nrows).map(|k| s.strings[k].clone()).collect(),
+        }),
+        v => {
+            return Err(Error::Unsupported(format!(
+                "deserializing table rows of {}",
+                v.class()
+            )));
+        }
+    })
+}
+
+/// The rows of a table, as 1x1 structs
+fn table_rows(t: Table) -> Result<Vec<Value>> {
+    let nrows = t.nrows();
+    (0..nrows)
+        .map(|i| {
+            let values = t
+                .columns
+                .iter()
+                .map(|c| column_row(c, i, nrows))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Value::Struct(Struct {
+                dims: vec![1, 1],
+                fields: t.names.clone(),
+                values,
+            }))
+        })
+        .collect()
+}
+
+/// The columns of a table, as a 1x1 struct
+fn table_columns(t: Table) -> Struct {
+    Struct {
+        dims: vec![1, 1],
+        fields: t.names,
+        values: t.columns,
     }
 }
 
@@ -669,6 +745,7 @@ impl<'de> de::Deserializer<'de> for Value {
                 None => visitor.visit_unit(),
             },
             Value::Struct(s) if s.len() == 1 => visitor.visit_map(MapDeserializer::new(s)),
+            Value::Table(t) => visitor.visit_map(MapDeserializer::new(table_columns(t))),
             v => visitor.visit_seq(SeqDeserializer(elements(v)?.into_iter())),
         }
     }
@@ -777,6 +854,7 @@ impl<'de> de::Deserializer<'de> for Value {
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         match self {
             Value::Struct(s) if s.len() == 1 => visitor.visit_map(MapDeserializer::new(s)),
+            Value::Table(t) => visitor.visit_map(MapDeserializer::new(table_columns(t))),
             Value::Struct(s) => Err(Error::Scalar(s.len())),
             v => Err(mismatch("struct", &v)),
         }

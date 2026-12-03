@@ -3,7 +3,7 @@
 //! Files are always written little-endian, with char data as UTF-16 code units
 //! (`miUTF16`), like MATLAB does.
 
-use super::mcos::Builder;
+use super::mcos::{Builder, CellValue};
 use super::parse::{
     FLAG_COMPLEX, FLAG_LOGICAL, MI_COMPRESSED, MI_DOUBLE, MI_INT8, MI_INT16, MI_INT32, MI_INT64,
     MI_MATRIX, MI_SINGLE, MI_UINT8, MI_UINT16, MI_UINT32, MI_UINT64, MI_UTF16,
@@ -104,8 +104,22 @@ pub(super) fn char_units(c: &Char) -> Result<(Vec<usize>, Vec<u16>)> {
 
 /// Encodes the payload of a `miMATRIX` element
 fn matrix(name: &str, value: &Value, objs: &Builder) -> Result<Vec<u8>> {
-    if let Value::String(s) = value {
-        return opaque(name, "string", &matrix("", &objs.reference(s), objs)?);
+    encode(name, value, objs, false)
+}
+
+/// Encodes the payload of a `miMATRIX` element; objects in the subsystem (`raw`) are plain
+/// `uint32` references, elsewhere they are wrapped as opaque objects
+fn encode(name: &str, value: &Value, objs: &Builder, raw: bool) -> Result<Vec<u8>> {
+    if let Value::String(_) | Value::Table(_) = value {
+        if raw {
+            return encode(name, &objs.reference(value), objs, raw);
+        }
+        let class = if value.as_table().is_some() {
+            "table"
+        } else {
+            "string"
+        };
+        return opaque(name, class, &matrix("", &objs.reference(value), objs)?);
     }
     let mut out = Vec::new();
 
@@ -176,7 +190,7 @@ fn matrix(name: &str, value: &Value, objs: &Builder) -> Result<Vec<u8>> {
         }
         Value::Cell(c) => {
             for v in c.cells() {
-                element(&mut out, MI_MATRIX, &matrix("", v, objs)?)?;
+                element(&mut out, MI_MATRIX, &encode("", v, objs, raw)?)?;
             }
         }
         Value::Struct(s) => {
@@ -192,7 +206,7 @@ fn matrix(name: &str, value: &Value, objs: &Builder) -> Result<Vec<u8>> {
             }
             element(&mut out, MI_INT8, &names)?;
             for v in &s.values {
-                element(&mut out, MI_MATRIX, &matrix("", v, objs)?)?;
+                element(&mut out, MI_MATRIX, &encode("", v, objs, raw)?)?;
             }
         }
         Value::Sparse(s) => {
@@ -219,7 +233,7 @@ fn matrix(name: &str, value: &Value, objs: &Builder) -> Result<Vec<u8>> {
                 element(&mut out, MI_DOUBLE, &doubles(imag))?;
             }
         }
-        Value::String(_) => unreachable!("written as an object"),
+        Value::String(_) | Value::Table(_) => unreachable!("written as an object"),
         Value::Unsupported { .. } => unreachable!("rejected by class_code"),
     }
     Ok(out)
@@ -289,11 +303,22 @@ fn subsystem(objs: &Builder) -> Result<Value> {
     element(&mut cell, MI_INT32, &dims)?;
     element(&mut cell, MI_INT8, b"")?;
     for (k, v) in cells.iter().enumerate() {
-        // MATLAB writes the second cell as an empty miMATRIX element
-        let data = if k == 1 {
-            Vec::new()
-        } else {
-            matrix("", v, objs)?
+        let data = match v {
+            // MATLAB writes the second cell as an empty miMATRIX element
+            _ if k == 1 => Vec::new(),
+            CellValue::Owned(v) => encode("", v, objs, true)?,
+            CellValue::Borrowed(v) => encode("", v, objs, true)?,
+            CellValue::Columns(columns) => {
+                let mut c = Vec::new();
+                element(&mut c, MI_UINT32, &[1u32.to_le_bytes(), [0; 4]].concat())?;
+                let dims = [1i32.to_le_bytes(), (columns.len() as i32).to_le_bytes()].concat();
+                element(&mut c, MI_INT32, &dims)?;
+                element(&mut c, MI_INT8, b"")?;
+                for v in columns.iter() {
+                    element(&mut c, MI_MATRIX, &encode("", v, objs, true)?)?;
+                }
+                c
+            }
         };
         element(&mut cell, MI_MATRIX, &data)?;
     }

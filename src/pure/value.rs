@@ -25,6 +25,8 @@ pub enum Class {
     Opaque,
     /// MATLAB `string` arrays (stored as opaque objects)
     String,
+    /// MATLAB tables (stored as opaque objects)
+    Table,
     Unknown(u8),
 }
 
@@ -74,6 +76,7 @@ impl fmt::Display for Class {
             Self::Function => "function_handle",
             Self::Opaque => "opaque",
             Self::String => "string",
+            Self::Table => "table",
             Self::Unknown(c) => return write!(f, "unknown class {c}"),
         };
         f.write_str(s)
@@ -283,6 +286,7 @@ pub enum Value {
     Struct(Struct),
     Sparse(Sparse),
     String(StringArray),
+    Table(Table),
     /// A class this reader does not decode yet (objects, function handles, ...)
     Unsupported {
         class: Class,
@@ -299,6 +303,7 @@ impl Value {
             Value::Struct(v) => &v.dims,
             Value::Sparse(v) => &v.dims,
             Value::String(v) => &v.dims,
+            Value::Table(v) => &v.dims,
             Value::Unsupported { dims, .. } => dims,
         }
     }
@@ -321,6 +326,7 @@ impl Value {
             Value::Struct(_) => Class::Struct,
             Value::Sparse(_) => Class::Sparse,
             Value::String(_) => Class::String,
+            Value::Table(_) => Class::Table,
             Value::Unsupported { class, .. } => *class,
         }
     }
@@ -357,6 +363,12 @@ impl Value {
     pub fn as_string(&self) -> Option<&StringArray> {
         match self {
             Value::String(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn as_table(&self) -> Option<&Table> {
+        match self {
+            Value::Table(v) => Some(v),
             _ => None,
         }
     }
@@ -921,5 +933,141 @@ impl StringArray {
 impl From<StringArray> for Value {
     fn from(s: StringArray) -> Self {
         Value::String(s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+
+/// A MATLAB table: named columns (variables) with the same number of rows
+///
+/// A column is any array whose first dimension is the number of rows: a numeric or
+/// logical column vector or matrix, a cell column, a string column, a nested table...
+///
+/// ```
+/// use matio_rs::pure::{MatFile, Numeric, StringArray, Table};
+/// # let file = tempfile::NamedTempFile::new().unwrap();
+/// let t = Table::new([
+///     ("x", Numeric::new(vec![3, 1], vec![1f64, 2., 3.])?.into()),
+///     ("name", StringArray::new(vec![3, 1], vec![Some("a".into()), Some("b".into()), None])?.into()),
+/// ])?
+/// .with_row_names(["r1", "r2", "r3"])?;
+/// MatFile::new().with("t", t)?.save(&file)?;
+///
+/// let f = MatFile::load(&file)?;
+/// let t = f.get("t").unwrap().as_table().unwrap();
+/// assert_eq!((t.nrows(), t.names()), (3, &["x".to_string(), "name".into()][..]));
+/// let x: Vec<f64> = t.column("x").unwrap().try_into()?;
+/// # assert_eq!(x, [1., 2., 3.]);
+/// # Ok::<(), matio_rs::pure::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct Table {
+    /// `[rows, columns]`
+    pub(crate) dims: Vec<usize>,
+    pub(crate) names: Vec<String>,
+    pub(crate) columns: Vec<Value>,
+    /// empty, or one name per row
+    pub(crate) row_names: Vec<String>,
+    /// MATLAB's table metadata (`Properties`) as read from a file, written back unchanged
+    pub(crate) props: Option<Box<Value>>,
+}
+
+impl Table {
+    /// Creates a table from `(name, column)` pairs
+    ///
+    /// The names must be unique and not empty, and the columns must have the same
+    /// number of rows (their first dimension).
+    pub fn new<N: Into<String>>(columns: impl IntoIterator<Item = (N, Value)>) -> Result<Self> {
+        let (names, columns): (Vec<String>, Vec<Value>) =
+            columns.into_iter().map(|(n, c)| (n.into(), c)).unzip();
+        for (i, n) in names.iter().enumerate() {
+            if n.is_empty() || names[..i].contains(n) {
+                return Err(Error::InvalidName(format!("table variable {n:?}")));
+            }
+        }
+        let nrows = columns.first().map_or(0, |c| c.dims()[0]);
+        if let Some(c) = columns.iter().position(|c| c.dims()[0] != nrows) {
+            return Err(Error::Shape(columns[c].dims().to_vec()));
+        }
+        Ok(Self {
+            dims: vec![nrows, columns.len()],
+            names,
+            columns,
+            row_names: Vec::new(),
+            props: None,
+        })
+    }
+    /// Sets the names of the rows, one per row
+    pub fn with_row_names<S: Into<String>>(
+        mut self,
+        names: impl IntoIterator<Item = S>,
+    ) -> Result<Self> {
+        let names: Vec<String> = names.into_iter().map(Into::into).collect();
+        if !names.is_empty() && names.len() != self.nrows() {
+            return Err(Error::Dims {
+                dims: self.dims.clone(),
+                len: names.len(),
+            });
+        }
+        self.row_names = names;
+        Ok(self)
+    }
+    /// `[rows, columns]`
+    pub fn dims(&self) -> &[usize] {
+        &self.dims
+    }
+    pub fn nrows(&self) -> usize {
+        self.dims[0]
+    }
+    /// The variable (column) names
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+    pub fn columns(&self) -> &[Value] {
+        &self.columns
+    }
+    /// The column named `name`
+    pub fn column(&self, name: &str) -> Option<&Value> {
+        self.names
+            .iter()
+            .position(|n| n == name)
+            .map(|i| &self.columns[i])
+    }
+    /// The row names, empty if the rows are not named
+    pub fn row_names(&self) -> &[String] {
+        &self.row_names
+    }
+    /// A text field of the table metadata (`Description`, ...), if set
+    fn text_property(&self, name: &str) -> Option<String> {
+        let v = self.props.as_ref()?.field(name).ok()?;
+        String::try_from(*v.first()?).ok().filter(|s| !s.is_empty())
+    }
+    /// A per-variable text field of the table metadata (`VariableUnits`, ...), if set
+    fn column_property(&self, name: &str) -> Vec<String> {
+        let Some(Ok(v)) = self.props.as_ref().map(|p| p.field(name)) else {
+            return Vec::new();
+        };
+        v.first()
+            .and_then(|v| Vec::<String>::try_from(*v).ok())
+            .unwrap_or_default()
+    }
+    /// `Properties.Description`, if set
+    pub fn description(&self) -> Option<String> {
+        self.text_property("Description")
+    }
+    /// `Properties.VariableUnits`: one per column, or empty if not set
+    pub fn units(&self) -> Vec<String> {
+        self.column_property("VariableUnits")
+    }
+    /// `Properties.VariableDescriptions`: one per column, or empty if not set
+    pub fn descriptions(&self) -> Vec<String> {
+        self.column_property("VariableDescriptions")
+    }
+}
+
+impl From<Table> for Value {
+    fn from(t: Table) -> Self {
+        Value::Table(t)
     }
 }
