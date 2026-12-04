@@ -2,7 +2,7 @@
 //!
 //! Reference: MathWorks, "MAT-File Format", Level 5 MAT-files.
 
-use super::mcos::Objects;
+use super::mcos::{CellSource, Objects};
 use super::value::{Cell, Char, Class, Data, Numeric, Sparse, Struct, Value};
 use super::{Error, Result};
 use flate2::read::ZlibDecoder;
@@ -249,8 +249,8 @@ fn parse_matrix(data: &[u8], e: Endian, objs: &Objects) -> Result<(String, Value
     if mi != MI_INT8 && mi != MI_UINT8 && mi != MI_UTF8 {
         return Err(malformed(format!("array name: invalid data type {mi}")));
     }
-    let name = String::from_utf8(name.to_vec())
-        .map_err(|_| malformed("array name is not valid UTF-8"))?;
+    let name =
+        String::from_utf8(name.to_vec()).map_err(|_| malformed("array name is not valid UTF-8"))?;
 
     let value = match class {
         Class::Double
@@ -371,7 +371,9 @@ fn parse_matrix(data: &[u8], e: Endian, objs: &Objects) -> Result<(String, Value
             if let Some(imag) = imag.as_mut() {
                 imag.truncate(nnz);
                 if imag.len() != nnz {
-                    return Err(malformed(format!("{name}: sparse imaginary part too short")));
+                    return Err(malformed(format!(
+                        "{name}: sparse imaginary part too short"
+                    )));
                 }
             }
             let mut sparse = Sparse::from_csc(nrows, ncols, col_ptrs, row_indices, real)
@@ -401,8 +403,6 @@ fn parse_opaque(c: &mut Cursor, e: Endian, objs: &Objects) -> Result<(String, Va
     expect_type(mi, MI_MATRIX, "object data")?;
     let (_, data) = parse_matrix(d, e, objs)?;
     let value = match (system.as_str(), class.as_str()) {
-        // the subsystem's object: its data is the cell array of every object property
-        (_, "FileWrapper__") => data,
         ("MCOS", class) => objs.resolve(class, &data)?,
         _ => Value::Unsupported {
             class: Class::Opaque,
@@ -412,11 +412,11 @@ fn parse_opaque(c: &mut Cursor, e: Endian, objs: &Objects) -> Result<(String, Va
     Ok((name, value))
 }
 
-/// The objects of the subsystem, whose element starts at `offset`
+/// The MAT-file stream of the subsystem, whose element starts at `offset`
 ///
-/// The subsystem is a `uint8` array holding a MAT-file stream (version and endian
-/// indicator, then elements) whose first element is a struct with a field `MCOS`.
-fn parse_subsystem(bytes: &[u8], offset: usize, e: Endian) -> Result<Objects> {
+/// The subsystem data is a `uint8` array holding a MAT-file stream: version and endian
+/// indicator, then elements.
+fn subsystem_stream(bytes: &[u8], offset: usize, e: Endian) -> Result<(Vec<u8>, Endian)> {
     let mut c = Cursor::new(bytes.get(offset..).unwrap_or_default(), e);
     let (mi, data) = c.element()?;
     let (_, value) = match mi {
@@ -431,10 +431,10 @@ fn parse_subsystem(bytes: &[u8], offset: usize, e: Endian) -> Result<Objects> {
         }
         _ => return Err(malformed("subsystem data is not an array")),
     };
-    let Some(Numeric {
+    let Value::Numeric(Numeric {
         real: Data::UInt8(stream),
         ..
-    }) = value.as_numeric()
+    }) = value
     else {
         return Err(malformed("subsystem data is not a uint8 array"));
     };
@@ -443,18 +443,67 @@ fn parse_subsystem(bytes: &[u8], offset: usize, e: Endian) -> Result<Objects> {
         Some(b"MI") => Endian::Big,
         _ => return Err(malformed("subsystem data without an endian indicator")),
     };
-    let (mi, data) = Cursor::new(stream.get(8..).unwrap_or_default(), se).element()?;
-    expect_type(mi, MI_MATRIX, "subsystem")?;
-    match parse_matrix(data, se, &Objects::default())?.1.field("MCOS")?.first() {
-        Some(Value::Cell(cells)) => Objects::from_cells(cells.cells()),
-        _ => Err(malformed("subsystem without MATLAB objects")),
+    Ok((stream, se))
+}
+
+/// The cells of the subsystem's `FileWrapper__` object, parsed on demand
+struct Cells<'a> {
+    cells: Vec<&'a [u8]>,
+    endian: Endian,
+}
+
+impl<'a> Cells<'a> {
+    /// Finds the cells in the subsystem stream: its first element is a 1x1 struct whose
+    /// field `MCOS` is the `FileWrapper__` object, whose data is the cell array
+    fn new(stream: &'a [u8], e: Endian) -> Result<Self> {
+        let next = |c: &mut Cursor<'a>, n: usize| -> Result<&'a [u8]> {
+            for _ in 0..n {
+                c.element()?;
+            }
+            let (mi, d) = c.element()?;
+            expect_type(mi, MI_MATRIX, "subsystem array")?;
+            Ok(d)
+        };
+        let mut c = Cursor::new(stream.get(8..).unwrap_or_default(), e);
+        let s = next(&mut c, 0)?;
+        // struct: flags, dims, name, field name length, field names, then the field
+        let o = next(&mut Cursor::new(s, e), 5)?;
+        // object: flags, name, type system, class name, then its data
+        let cell = next(&mut Cursor::new(o, e), 4)?;
+        // cell: flags, dims, name, then the cells
+        let mut c = Cursor::new(cell, e);
+        for _ in 0..3 {
+            c.element()?;
+        }
+        let mut cells = Vec::new();
+        while !c.is_empty() {
+            let (mi, d) = c.element()?;
+            expect_type(mi, MI_MATRIX, "subsystem cell")?;
+            cells.push(d);
+        }
+        Ok(Self { cells, endian: e })
+    }
+}
+
+impl CellSource for Cells<'_> {
+    fn len(&self) -> usize {
+        self.cells.len()
+    }
+    fn cell(&self, index: usize, objs: &Objects) -> Result<Value> {
+        let data = self
+            .cells
+            .get(index)
+            .ok_or_else(|| malformed(format!("subsystem cell {index} not found")))?;
+        Ok(parse_matrix(data, self.endian, objs)?.1)
     }
 }
 
 /// Parses a Level-5 MAT-file
 pub(crate) fn parse_file(bytes: &[u8]) -> Result<(String, Vec<(String, Value)>)> {
     if bytes.len() < HEADER_LEN {
-        return Err(Error::NotMat("file is shorter than the 128-byte header".into()));
+        return Err(Error::NotMat(
+            "file is shorter than the 128-byte header".into(),
+        ));
     }
     let endian = match &bytes[126..128] {
         b"IM" => Endian::Little,
@@ -485,12 +534,15 @@ pub(crate) fn parse_file(bytes: &[u8]) -> Result<(String, Vec<(String, Value)>)>
     // the objects of the subsystem, before the variables that refer to them; a subsystem
     // that can't be decoded leaves the objects unsupported
     let offset = prims!(&bytes[116..124], endian, u64).next().unwrap();
-    let objs = match usize::try_from(offset) {
-        Ok(o) if o >= HEADER_LEN && o < bytes.len() => {
-            parse_subsystem(bytes, o, endian).unwrap_or_default()
-        }
-        _ => Objects::default(),
+    let stream = match usize::try_from(offset) {
+        Ok(o) if o >= HEADER_LEN && o < bytes.len() => subsystem_stream(bytes, o, endian).ok(),
+        _ => None,
     };
+    let cells = stream.as_ref().and_then(|(s, se)| Cells::new(s, *se).ok());
+    let objs = cells
+        .as_ref()
+        .and_then(|c| Objects::new(c).ok())
+        .unwrap_or_default();
 
     let mut vars = Vec::new();
     let mut c = Cursor::new(&bytes[HEADER_LEN..], endian);

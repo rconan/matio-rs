@@ -18,17 +18,17 @@
 //! HDF5 dimensions are the MATLAB dimensions reversed, so the data keeps MATLAB's
 //! column-major order.
 
+use super::mcos::{Builder, CellSource, CellValue, Objects};
 use super::parse::{
     Endian, MI_DOUBLE, MI_INT8, MI_INT16, MI_INT32, MI_INT64, MI_SINGLE, MI_UINT8, MI_UINT16,
     MI_UINT32, MI_UINT64, decode_numeric,
 };
-use super::mcos::{Builder, Objects};
 use super::value::{Cell, Char, Class, Data, Numeric, Sparse, Struct, Value};
 use super::write::{char_units, data_bytes, header_for};
 use super::{Error, Result, check_name};
 use hdf5_pure::{
-    AttrValue, CompoundTypeBuilder, DType, Dataset, DatasetBuilder, Datatype, File,
-    FileBuilder, FinishedGroup, Group, GroupBuilder, LibVer, Object, UserblockSize,
+    AttrValue, CompoundTypeBuilder, DType, Dataset, DatasetBuilder, Datatype, File, FileBuilder,
+    FinishedGroup, Group, GroupBuilder, LibVer, Object, UserblockSize,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -197,10 +197,14 @@ fn split_complex(dtype: &DType, raw: &[u8]) -> Result<Option<ComplexParts>> {
         return Ok(None);
     };
     let [(re, re_t), (im, im_t)] = fields.as_slice() else {
-        return Err(Error::Unsupported(format!("HDF5 compound datatype {dtype}")));
+        return Err(Error::Unsupported(format!(
+            "HDF5 compound datatype {dtype}"
+        )));
     };
     if re != "real" || im != "imag" || re_t != im_t {
-        return Err(Error::Unsupported(format!("HDF5 compound datatype {dtype}")));
+        return Err(Error::Unsupported(format!(
+            "HDF5 compound datatype {dtype}"
+        )));
     }
     let mi = mi_type(re_t)?;
     let w = width(mi);
@@ -212,11 +216,13 @@ fn split_complex(dtype: &DType, raw: &[u8]) -> Result<Option<ComplexParts>> {
     Ok(Some((mi, real, imag)))
 }
 
-fn read_object(object: Object, o: &Objects) -> Result<Value> {
+fn read_object(object: &Object, o: &Objects) -> Result<Value> {
     match object {
-        Object::Group(g) => read_group(&g, o),
-        Object::Dataset(d) => read_dataset(&d, o),
-        _ => Err(Error::Unsupported("HDF5 object that is neither a group nor a dataset".into())),
+        Object::Group(g) => read_group(g, o),
+        Object::Dataset(d) => read_dataset(d, o),
+        _ => Err(Error::Unsupported(
+            "HDF5 object that is neither a group nor a dataset".into(),
+        )),
     }
 }
 
@@ -283,7 +289,12 @@ fn read_dataset(ds: &Dataset, o: &Objects) -> Result<Value> {
     if attrs.uint("MATLAB_object_decode") == Some(3) && dtype == DType::U32 {
         let reference = Value::Numeric(Numeric {
             dims,
-            real: decode_numeric(Class::UInt32, MI_UINT32, &ds.read_raw().map_err(h5)?, Endian::Little)?,
+            real: decode_numeric(
+                Class::UInt32,
+                MI_UINT32,
+                &ds.read_raw().map_err(h5)?,
+                Endian::Little,
+            )?,
             imag: None,
             logical: false,
         });
@@ -300,7 +311,7 @@ fn read_dataset(ds: &Dataset, o: &Objects) -> Result<Value> {
             .dereference()
             .map_err(h5)?
             .into_iter()
-            .map(|x| read_object(x, o))
+            .map(|x| read_object(&x, o))
             .collect::<Result<Vec<_>>>()?;
         return Ok(Value::Cell(Cell { dims, cells }));
     }
@@ -350,7 +361,10 @@ fn read_dataset(ds: &Dataset, o: &Objects) -> Result<Value> {
         },
     };
     if value.len() != value.dims().iter().product::<usize>() && value.as_char().is_none() {
-        return Err(malformed(format!("{class} data does not fit dimensions {:?}", value.dims())));
+        return Err(malformed(format!(
+            "{class} data does not fit dimensions {:?}",
+            value.dims()
+        )));
     }
     Ok(value)
 }
@@ -446,7 +460,7 @@ fn read_struct(g: &Group, attrs: &Attrs, o: &Objects) -> Result<Value> {
     let mut values = Vec::with_capacity(nel * columns.len());
     for _ in 0..nel {
         for c in columns.iter_mut() {
-            values.push(read_object(c.next().unwrap(), o)?);
+            values.push(read_object(&c.next().unwrap(), o)?);
         }
     }
     Ok(Value::Struct(Struct {
@@ -481,7 +495,12 @@ fn read_sparse(g: &Group, nrows: usize, attrs: &Attrs) -> Result<Value> {
             let raw = ds.read_raw().map_err(h5)?;
             let (mi, re, im) = split_complex(&dtype, &raw)?.expect("a compound datatype");
             real = double(decode_numeric(Class::Double, mi, &re, Endian::Little)?)?;
-            imag = Some(double(decode_numeric(Class::Double, mi, &im, Endian::Little)?)?);
+            imag = Some(double(decode_numeric(
+                Class::Double,
+                mi,
+                &im,
+                Endian::Little,
+            )?)?);
         } else {
             real = double(read_data(&ds, &dtype)?)?;
         }
@@ -502,16 +521,31 @@ fn read_sparse(g: &Group, nrows: usize, attrs: &Attrs) -> Result<Value> {
     Ok(Value::Sparse(sparse))
 }
 
-/// The objects of `/#subsystem#/MCOS`: references to the cells of the `FileWrapper__` object
-fn subsystem(root: &Group) -> Result<Objects> {
-    let mcos = root.group(SUBSYSTEM).and_then(|g| g.dataset("MCOS")).map_err(h5)?;
-    let cells = mcos
-        .dereference()
-        .map_err(h5)?
-        .into_iter()
-        .map(|x| read_object(x, &Objects::default()))
-        .collect::<Result<Vec<_>>>()?;
-    Objects::from_cells(&cells)
+/// The cells of the subsystem's `FileWrapper__` object: the objects `/#subsystem#/MCOS`
+/// references, read on demand
+struct Cells(Vec<Object>);
+
+impl Cells {
+    fn new(root: &Group) -> Result<Self> {
+        let mcos = root
+            .group(SUBSYSTEM)
+            .and_then(|g| g.dataset("MCOS"))
+            .map_err(h5)?;
+        Ok(Self(mcos.dereference().map_err(h5)?))
+    }
+}
+
+impl CellSource for Cells {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn cell(&self, index: usize, objs: &Objects) -> Result<Value> {
+        let object = self
+            .0
+            .get(index)
+            .ok_or_else(|| malformed(format!("subsystem cell {index} not found")))?;
+        read_object(object, objs)
+    }
 }
 
 /// Parses a v7.3 MAT-file; variables are returned in name order
@@ -524,11 +558,15 @@ pub(crate) fn parse_file(bytes: Vec<u8>) -> Result<(String, Vec<(String, Value)>
     let file = File::from_bytes(bytes).map_err(h5)?;
     let root = file.root();
     // a subsystem that can't be decoded leaves the objects unsupported
-    let objs = if root.groups().map_err(h5)?.iter().any(|g| g == SUBSYSTEM) {
-        subsystem(&root).unwrap_or_default()
+    let cells = if root.groups().map_err(h5)?.iter().any(|g| g == SUBSYSTEM) {
+        Cells::new(&root).ok()
     } else {
-        Objects::default()
+        None
     };
+    let objs = cells
+        .as_ref()
+        .and_then(|c| Objects::new(c).ok())
+        .unwrap_or_default();
     let mut vars = Vec::new();
     let context = |name: &str| {
         let name = name.to_string();
@@ -540,7 +578,10 @@ pub(crate) fn parse_file(bytes: Vec<u8>) -> Result<(String, Vec<(String, Value)>
     // `#refs#` and `#subsystem#` are not variables
     for name in root.groups().map_err(h5)? {
         if !name.starts_with('#') {
-            let value = root.group(&name).map_err(h5).and_then(|g| read_group(&g, &objs));
+            let value = root
+                .group(&name)
+                .map_err(h5)
+                .and_then(|g| read_group(&g, &objs));
             vars.push((name.clone(), value.map_err(context(&name))?));
         }
     }
@@ -593,12 +634,21 @@ impl Container for GroupBuilder {
 
 /// Values referenced by cells and struct arrays, written into `/#refs#` afterwards
 struct Refs<'v> {
-    pending: VecDeque<(String, &'v Value)>,
+    /// with whether the value is in the subsystem, where objects are plain references
+    pending: VecDeque<(String, Pending<'v>, bool)>,
     count: usize,
+}
+enum Pending<'v> {
+    Value(&'v Value),
+    /// a 1xN cell array of these values
+    Columns(&'v [Value]),
 }
 impl<'v> Refs<'v> {
     /// Queues `value` and returns the path it will be written at
-    fn add(&mut self, value: &'v Value) -> String {
+    fn add(&mut self, value: &'v Value, raw: bool) -> String {
+        self.queue(Pending::Value(value), raw)
+    }
+    fn queue(&mut self, value: Pending<'v>, raw: bool) -> String {
         // MATLAB names them a, b, ..., z, ba, bb, ...; `a` is its canonical empty array
         self.count += 1;
         let mut n = self.count;
@@ -613,7 +663,7 @@ impl<'v> Refs<'v> {
         name.reverse();
         let name = String::from_utf8(name).unwrap();
         let path = format!("/{REFS}/{name}");
-        self.pending.push_back((name, value));
+        self.pending.push_back((name, value, raw));
         path
     }
 }
@@ -678,7 +728,9 @@ fn write_empty<'c>(
 
 struct Writer<'v> {
     refs: Refs<'v>,
-    objs: &'v Builder,
+    objs: &'v Builder<'v>,
+    /// writing the subsystem, where objects are plain references
+    raw: bool,
 }
 
 impl<'v> Writer<'v> {
@@ -725,7 +777,11 @@ impl<'v> Writer<'v> {
                     write_empty(c, name, "cell", cell.dims());
                     return Ok(());
                 }
-                let paths: Vec<String> = cell.cells().iter().map(|v| self.refs.add(v)).collect();
+                let paths: Vec<String> = cell
+                    .cells()
+                    .iter()
+                    .map(|v| self.refs.add(v, self.raw))
+                    .collect();
                 let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
                 let ds = c.dataset(name);
                 ds.with_path_references(&paths)
@@ -758,8 +814,9 @@ impl<'v> Writer<'v> {
                     }
                     let nf = s.fields().len();
                     for (k, f) in s.fields().iter().enumerate() {
-                        let paths: Vec<String> =
-                            (0..nel).map(|i| self.refs.add(&s.values[i * nf + k])).collect();
+                        let paths: Vec<String> = (0..nel)
+                            .map(|i| self.refs.add(&s.values[i * nf + k], self.raw))
+                            .collect();
                         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
                         g.create_dataset(f)
                             .with_path_references(&paths)
@@ -803,14 +860,23 @@ impl<'v> Writer<'v> {
                 }
                 c.add(g.finish());
             }
-            Value::String(st) => {
-                let reference = self.objs.reference(st);
+            Value::String(_) | Value::Table(_) => {
+                let reference = self.objs.reference(value);
                 let r = reference.as_numeric().expect("a uint32 array");
                 let ds = c.dataset(name);
                 ds.with_raw_data(datatype(r.real()), data_bytes(r.real()).1, 6)
                     .with_shape(&storage(r.dims()));
-                ds.set_attr("MATLAB_class", ascii("string"));
-                ds.set_attr("MATLAB_object_decode", AttrValue::I32(3));
+                if self.raw {
+                    ds.set_attr("MATLAB_class", ascii("uint32"));
+                } else {
+                    let class = if value.as_table().is_some() {
+                        "table"
+                    } else {
+                        "string"
+                    };
+                    ds.set_attr("MATLAB_class", ascii(class));
+                    ds.set_attr("MATLAB_object_decode", AttrValue::I32(3));
+                }
             }
             Value::Unsupported { class, .. } => {
                 return Err(Error::Unsupported(format!("writing {class} arrays")));
@@ -829,15 +895,20 @@ pub(crate) fn write_file<W: Write>(w: &mut W, vars: &[(String, Value)]) -> Resul
     let mut file = FileBuilder::new();
     file.with_libver_bounds(LibVer::Earliest, LibVer::V18)
         .with_userblock(UserblockSize::MIN)
-        .with_userblock_content(&header_for(0x0200, "MATLAB 7.3 MAT-file", " HDF5 schema 1.00 ."));
+        .with_userblock_content(&header_for(
+            0x0200,
+            "MATLAB 7.3 MAT-file",
+            " HDF5 schema 1.00 .",
+        ));
     let objs = Builder::new(vars.iter().map(|(_, v)| v));
-    let cells = if objs.is_empty() { Vec::new() } else { objs.cells() };
+    let cells = objs.cells();
     let mut writer = Writer {
         refs: Refs {
             pending: VecDeque::new(),
             count: 0,
         },
         objs: &objs,
+        raw: false,
     };
     for (name, value) in vars {
         check_name(name)?;
@@ -849,7 +920,14 @@ pub(crate) fn write_file<W: Write>(w: &mut W, vars: &[(String, Value)]) -> Resul
             })?;
     }
     if !cells.is_empty() {
-        let paths: Vec<String> = cells.iter().map(|v| writer.refs.add(v)).collect();
+        let paths: Vec<String> = cells
+            .iter()
+            .map(|v| match v {
+                CellValue::Owned(v) => writer.refs.add(v, true),
+                CellValue::Borrowed(v) => writer.refs.add(v, true),
+                CellValue::Columns(c) => writer.refs.queue(Pending::Columns(c), true),
+            })
+            .collect();
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
         let mut g = file.create_group(SUBSYSTEM);
         let ds = g.create_dataset("MCOS");
@@ -863,8 +941,23 @@ pub(crate) fn write_file<W: Write>(w: &mut W, vars: &[(String, Value)]) -> Resul
         let mut refs = file.create_group(REFS);
         write_empty(&mut refs, "a", "canonical empty", &[0, 0]);
         // elements may reference more elements
-        while let Some((name, value)) = writer.refs.pending.pop_front() {
-            writer.value(&mut refs, &name, value)?;
+        while let Some((name, value, raw)) = writer.refs.pending.pop_front() {
+            writer.raw = raw;
+            match value {
+                Pending::Value(value) => writer.value(&mut refs, &name, value)?,
+                Pending::Columns([]) => {
+                    write_empty(&mut refs, &name, "cell", &[1, 0]);
+                }
+                Pending::Columns(columns) => {
+                    let paths: Vec<String> =
+                        columns.iter().map(|v| writer.refs.add(v, raw)).collect();
+                    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+                    let ds = refs.create_dataset(&name);
+                    ds.with_path_references(&paths)
+                        .with_shape(&storage(&[1, columns.len()]));
+                    ds.set_attr("MATLAB_class", ascii("cell"));
+                }
+            }
         }
         file.add_group(refs.finish());
     }
