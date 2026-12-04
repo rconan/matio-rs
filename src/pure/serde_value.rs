@@ -20,9 +20,10 @@
 //! [Value] to keep a sparse array sparse. MATLAB `string` arrays deserialize like char
 //! arrays (into `String`, `Vec<String>`, ...), with `<missing>` as `None`; strings are
 //! serialized as char arrays. A table deserializes as a sequence of rows (`Vec<Row>`, each
-//! row a struct of the columns' values) or as a struct or map of its columns.
+//! row a struct of the columns' values) or as a struct or map of its columns. A datetime
+//! deserializes as its milliseconds since 1970-01-01 (see [DateTime](super::DateTime)).
 
-use super::value::{Cell, Char, Data, Numeric, StringArray, Struct, Table, Value};
+use super::value::{Cell, Char, Data, DateTime, Numeric, StringArray, Struct, Table, Value};
 use super::{Error, Result};
 use serde::{
     de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, Visitor},
@@ -433,6 +434,7 @@ impl Num {
 impl Value {
     fn scalar_num(&self, target: &str) -> Result<Num> {
         let n = match self {
+            Value::DateTime(t) => return Value::from_datetime(t.clone()).scalar_num(target),
             Value::Numeric(n) if !n.is_complex() => n,
             v => return Err(mismatch(target, v)),
         };
@@ -450,6 +452,22 @@ impl Value {
             Data::UInt32(x) => Num::Int(x[0] as i128),
             Data::Int64(x) => Num::Int(x[0] as i128),
             Data::UInt64(x) => Num::Int(x[0] as i128),
+        })
+    }
+}
+
+impl Value {
+    /// A datetime array as its milliseconds since 1970, for deserializing
+    fn from_datetime(t: DateTime) -> Value {
+        let millis = match t.fraction {
+            Some(f) => t.millis.iter().zip(f).map(|(m, f)| m + f).collect(),
+            None => t.millis,
+        };
+        Value::Numeric(Numeric {
+            dims: t.dims,
+            real: Data::Double(millis),
+            imag: None,
+            logical: false,
         })
     }
 }
@@ -537,6 +555,7 @@ fn elements(value: Value) -> Result<Vec<Value>> {
             })
             .collect()),
         Value::Table(t) => table_rows(t),
+        Value::DateTime(t) => elements(Value::from_datetime(t)),
         v @ Value::Unsupported { .. } => Err(mismatch("an array", &v)),
     }
 }
@@ -577,6 +596,16 @@ fn column_row(column: &Value, i: usize, nrows: usize) -> Result<Value> {
         Value::String(s) => Value::String(StringArray {
             dims: vec![1, width],
             strings: pick(nrows).map(|k| s.strings[k].clone()).collect(),
+        }),
+        Value::DateTime(t) => Value::DateTime(DateTime {
+            dims: vec![1, width],
+            millis: pick(nrows).map(|k| t.millis[k]).collect(),
+            fraction: t
+                .fraction
+                .as_ref()
+                .map(|f| pick(nrows).map(|k| f[k]).collect()),
+            time_zone: t.time_zone.clone(),
+            format: t.format.clone(),
         }),
         v => {
             return Err(Error::Unsupported(format!(
@@ -746,6 +775,7 @@ impl<'de> de::Deserializer<'de> for Value {
             },
             Value::Struct(s) if s.len() == 1 => visitor.visit_map(MapDeserializer::new(s)),
             Value::Table(t) => visitor.visit_map(MapDeserializer::new(table_columns(t))),
+            Value::DateTime(t) => Value::from_datetime(t).deserialize_any(visitor),
             v => visitor.visit_seq(SeqDeserializer(elements(v)?.into_iter())),
         }
     }

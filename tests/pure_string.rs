@@ -72,7 +72,7 @@ fn matlab_v73() {
     }
 }
 
-/// Strings in a file with other objects, which are not decoded
+/// Strings in a file with another class of object, a datetime
 #[test]
 fn mixed_objects() {
     let mut files = vec!["matlab_string_mixed_v7.mat"];
@@ -83,11 +83,9 @@ fn mixed_objects() {
         let f = load(file);
         assert_eq!(f.var::<String>("s1").unwrap(), "hello", "{file}");
         assert_eq!(f.var::<Vec<String>>("s2").unwrap().len(), 4, "{file}");
-        assert!(
-            matches!(f.get("dt"), Some(Value::Unsupported { .. })),
-            "{file}: {:?}",
-            f.get("dt")
-        );
+        // datetime(2020, 1, 2)
+        let dt = f.get("dt").unwrap().as_datetime().unwrap();
+        assert_eq!(dt.millis(), [1_577_923_200_000.], "{file}");
     }
 }
 

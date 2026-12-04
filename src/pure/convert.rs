@@ -1,6 +1,6 @@
 //! Conversions from [Value] into Rust types
 
-use super::value::{Class, Data, Sparse, StringArray, Table, Value};
+use super::value::{Class, Data, DateTime, Sparse, StringArray, Table, Value};
 use super::{Error, Result};
 
 fn mismatch(expected: impl ToString, found: impl ToString) -> Error {
@@ -154,5 +154,16 @@ impl TryFrom<&Value> for Table {
             .as_table()
             .cloned()
             .ok_or_else(|| mismatch(Class::Table, value.class()))
+    }
+}
+
+/// A datetime array
+impl TryFrom<&Value> for DateTime {
+    type Error = Error;
+    fn try_from(value: &Value) -> Result<Self> {
+        value
+            .as_datetime()
+            .cloned()
+            .ok_or_else(|| mismatch(Class::DateTime, value.class()))
     }
 }

@@ -27,6 +27,8 @@ pub enum Class {
     String,
     /// MATLAB tables (stored as opaque objects)
     Table,
+    /// MATLAB `datetime` arrays (stored as opaque objects)
+    DateTime,
     Unknown(u8),
 }
 
@@ -77,6 +79,7 @@ impl fmt::Display for Class {
             Self::Opaque => "opaque",
             Self::String => "string",
             Self::Table => "table",
+            Self::DateTime => "datetime",
             Self::Unknown(c) => return write!(f, "unknown class {c}"),
         };
         f.write_str(s)
@@ -287,6 +290,7 @@ pub enum Value {
     Sparse(Sparse),
     String(StringArray),
     Table(Table),
+    DateTime(DateTime),
     /// A class this reader does not decode yet (objects, function handles, ...)
     Unsupported {
         class: Class,
@@ -304,6 +308,7 @@ impl Value {
             Value::Sparse(v) => &v.dims,
             Value::String(v) => &v.dims,
             Value::Table(v) => &v.dims,
+            Value::DateTime(v) => &v.dims,
             Value::Unsupported { dims, .. } => dims,
         }
     }
@@ -327,6 +332,7 @@ impl Value {
             Value::Sparse(_) => Class::Sparse,
             Value::String(_) => Class::String,
             Value::Table(_) => Class::Table,
+            Value::DateTime(_) => Class::DateTime,
             Value::Unsupported { class, .. } => *class,
         }
     }
@@ -369,6 +375,12 @@ impl Value {
     pub fn as_table(&self) -> Option<&Table> {
         match self {
             Value::Table(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn as_datetime(&self) -> Option<&DateTime> {
+        match self {
+            Value::DateTime(v) => Some(v),
             _ => None,
         }
     }
@@ -1069,5 +1081,98 @@ impl Table {
 impl From<Table> for Value {
     fn from(t: Table) -> Self {
         Value::Table(t)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Datetimes
+
+/// A MATLAB `datetime` array, in column-major order
+///
+/// Each element is a number of milliseconds since 1970-01-01 00:00:00, `NaN` for `NaT`.
+/// With a time zone, that is UTC (a Unix time in milliseconds); without one (MATLAB's
+/// default, "unzoned"), it is the wall-clock time read as if it were UTC.
+///
+/// MATLAB keeps sub-millisecond precision as a second, small part of each value:
+/// [DateTime::fraction] (the time is `millis + fraction`).
+///
+/// ```
+/// use matio_rs::pure::{DateTime, MatFile};
+/// # let file = tempfile::NamedTempFile::new().unwrap();
+/// // 2020-01-02 03:04:05.250 UTC
+/// let t = DateTime::scalar(1_577_934_245_250.).with_time_zone("UTC");
+/// MatFile::new().with("t", t)?.save(&file)?;
+/// let t: DateTime = MatFile::load(&file)?.var("t")?;
+/// assert_eq!((t.millis(), t.time_zone()), (&[1_577_934_245_250.][..], "UTC"));
+/// # Ok::<(), matio_rs::pure::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct DateTime {
+    pub(crate) dims: Vec<usize>,
+    pub(crate) millis: Vec<f64>,
+    /// sub-millisecond corrections, when MATLAB stores them
+    pub(crate) fraction: Option<Vec<f64>>,
+    pub(crate) time_zone: String,
+    pub(crate) format: String,
+}
+
+impl DateTime {
+    /// A datetime array of dimensions `dims`, from column-major milliseconds since
+    /// 1970-01-01 (`NaN` for `NaT`)
+    pub fn new(dims: Vec<usize>, millis: Vec<f64>) -> Result<Self> {
+        check_dims(&dims, millis.len())?;
+        Ok(Self {
+            dims,
+            millis,
+            fraction: None,
+            time_zone: String::new(),
+            format: String::new(),
+        })
+    }
+    /// A 1x1 datetime
+    pub fn scalar(millis: f64) -> Self {
+        Self {
+            dims: vec![1, 1],
+            millis: vec![millis],
+            fraction: None,
+            time_zone: String::new(),
+            format: String::new(),
+        }
+    }
+    /// Sets the time zone (an IANA name such as `UTC` or `Europe/Paris`; empty: unzoned)
+    pub fn with_time_zone(mut self, time_zone: impl Into<String>) -> Self {
+        self.time_zone = time_zone.into();
+        self
+    }
+    /// Sets the display format (MATLAB's `Format`, such as `yyyy-MM-dd HH:mm:ss`; empty:
+    /// MATLAB's default)
+    pub fn with_format(mut self, format: impl Into<String>) -> Self {
+        self.format = format.into();
+        self
+    }
+    pub fn dims(&self) -> &[usize] {
+        &self.dims
+    }
+    /// Milliseconds since 1970-01-01, `NaN` for `NaT`
+    pub fn millis(&self) -> &[f64] {
+        &self.millis
+    }
+    /// The sub-millisecond part of each value, if MATLAB stored one
+    pub fn fraction(&self) -> Option<&[f64]> {
+        self.fraction.as_deref()
+    }
+    /// The time zone, empty if unzoned
+    pub fn time_zone(&self) -> &str {
+        &self.time_zone
+    }
+    /// The display format, empty for MATLAB's default
+    pub fn format(&self) -> &str {
+        &self.format
+    }
+}
+
+impl From<DateTime> for Value {
+    fn from(t: DateTime) -> Self {
+        Value::DateTime(t)
     }
 }
