@@ -2,6 +2,7 @@
 //!
 //! Reference: MathWorks, "MAT-File Format", Level 5 MAT-files.
 
+use super::mcos::Objects;
 use super::value::{Cell, Char, Class, Data, Numeric, Sparse, Struct, Value};
 use super::{Error, Result};
 use flate2::read::ZlibDecoder;
@@ -206,7 +207,7 @@ fn expect_type(found: u32, expected: u32, what: &str) -> Result<()> {
 }
 
 /// Parses the payload of a `miMATRIX` element into its name and value
-fn parse_matrix(data: &[u8], e: Endian) -> Result<(String, Value)> {
+fn parse_matrix(data: &[u8], e: Endian, objs: &Objects) -> Result<(String, Value)> {
     if data.is_empty() {
         // an empty miMATRIX element stands for an empty array
         return Ok((
@@ -230,6 +231,10 @@ fn parse_matrix(data: &[u8], e: Endian) -> Result<(String, Value)> {
     let class = Class::from_code((flags & 0xff) as u8);
     let complex = flags & FLAG_COMPLEX != 0;
     let logical = flags & FLAG_LOGICAL != 0;
+
+    if class == Class::Opaque {
+        return parse_opaque(&mut c, e, objs);
+    }
 
     // dimensions
     let (mi, dims) = c.element()?;
@@ -293,7 +298,7 @@ fn parse_matrix(data: &[u8], e: Endian) -> Result<(String, Value)> {
                 .map(|_| {
                     let (mi, d) = c.element()?;
                     expect_type(mi, MI_MATRIX, "cell element")?;
-                    parse_matrix(d, e).map(|(_, v)| v)
+                    parse_matrix(d, e, objs).map(|(_, v)| v)
                 })
                 .collect::<Result<Vec<_>>>()?;
             Value::Cell(Cell { dims, cells })
@@ -322,7 +327,7 @@ fn parse_matrix(data: &[u8], e: Endian) -> Result<(String, Value)> {
                 .map(|_| {
                     let (mi, d) = c.element()?;
                     expect_type(mi, MI_MATRIX, "struct field")?;
-                    parse_matrix(d, e).map(|(_, v)| v)
+                    parse_matrix(d, e, objs).map(|(_, v)| v)
                 })
                 .collect::<Result<Vec<_>>>()?;
             Value::Struct(Struct {
@@ -380,6 +385,72 @@ fn parse_matrix(data: &[u8], e: Endian) -> Result<(String, Value)> {
     Ok((name, value))
 }
 
+/// An object: name, type system (`MCOS` for MATLAB classes), class name, then its data
+fn parse_opaque(c: &mut Cursor, e: Endian, objs: &Objects) -> Result<(String, Value)> {
+    let mut text = |what: &str| -> Result<String> {
+        let (mi, t) = c.element()?;
+        if mi != MI_INT8 && mi != MI_UINT8 && mi != MI_UTF8 {
+            return Err(malformed(format!("object {what}: invalid data type {mi}")));
+        }
+        String::from_utf8(t.to_vec()).map_err(|_| malformed(format!("object {what} is not UTF-8")))
+    };
+    let name = text("name")?;
+    let system = text("type system")?;
+    let class = text("class name")?;
+    let (mi, d) = c.element()?;
+    expect_type(mi, MI_MATRIX, "object data")?;
+    let (_, data) = parse_matrix(d, e, objs)?;
+    let value = match (system.as_str(), class.as_str()) {
+        // the subsystem's object: its data is the cell array of every object property
+        (_, "FileWrapper__") => data,
+        ("MCOS", class) => objs.resolve(class, &data)?,
+        _ => Value::Unsupported {
+            class: Class::Opaque,
+            dims: vec![1, 1],
+        },
+    };
+    Ok((name, value))
+}
+
+/// The objects of the subsystem, whose element starts at `offset`
+///
+/// The subsystem is a `uint8` array holding a MAT-file stream (version and endian
+/// indicator, then elements) whose first element is a struct with a field `MCOS`.
+fn parse_subsystem(bytes: &[u8], offset: usize, e: Endian) -> Result<Objects> {
+    let mut c = Cursor::new(bytes.get(offset..).unwrap_or_default(), e);
+    let (mi, data) = c.element()?;
+    let (_, value) = match mi {
+        MI_MATRIX => parse_matrix(data, e, &Objects::default())?,
+        MI_COMPRESSED => {
+            let mut buf = Vec::new();
+            ZlibDecoder::new(data)
+                .read_to_end(&mut buf)
+                .map_err(|e| malformed(format!("zlib decompression failed: {e}")))?;
+            let (_, data) = Cursor::new(&buf, e).element()?;
+            parse_matrix(data, e, &Objects::default())?
+        }
+        _ => return Err(malformed("subsystem data is not an array")),
+    };
+    let Some(Numeric {
+        real: Data::UInt8(stream),
+        ..
+    }) = value.as_numeric()
+    else {
+        return Err(malformed("subsystem data is not a uint8 array"));
+    };
+    let se = match stream.get(2..4) {
+        Some(b"IM") => Endian::Little,
+        Some(b"MI") => Endian::Big,
+        _ => return Err(malformed("subsystem data without an endian indicator")),
+    };
+    let (mi, data) = Cursor::new(stream.get(8..).unwrap_or_default(), se).element()?;
+    expect_type(mi, MI_MATRIX, "subsystem")?;
+    match parse_matrix(data, se, &Objects::default())?.1.field("MCOS")?.first() {
+        Some(Value::Cell(cells)) => Objects::from_cells(cells.cells()),
+        _ => Err(malformed("subsystem without MATLAB objects")),
+    }
+}
+
 /// Parses a Level-5 MAT-file
 pub(crate) fn parse_file(bytes: &[u8]) -> Result<(String, Vec<(String, Value)>)> {
     if bytes.len() < HEADER_LEN {
@@ -411,12 +482,22 @@ pub(crate) fn parse_file(bytes: &[u8]) -> Result<(String, Vec<(String, Value)>)>
         .trim_end_matches(['\0', ' '])
         .to_string();
 
+    // the objects of the subsystem, before the variables that refer to them; a subsystem
+    // that can't be decoded leaves the objects unsupported
+    let offset = prims!(&bytes[116..124], endian, u64).next().unwrap();
+    let objs = match usize::try_from(offset) {
+        Ok(o) if o >= HEADER_LEN && o < bytes.len() => {
+            parse_subsystem(bytes, o, endian).unwrap_or_default()
+        }
+        _ => Objects::default(),
+    };
+
     let mut vars = Vec::new();
     let mut c = Cursor::new(&bytes[HEADER_LEN..], endian);
     while !c.is_empty() {
         let (mi, data) = c.element()?;
         let var = match mi {
-            MI_MATRIX => parse_matrix(data, endian)?,
+            MI_MATRIX => parse_matrix(data, endian, &objs)?,
             MI_COMPRESSED => {
                 let mut buf = Vec::new();
                 ZlibDecoder::new(data)
@@ -427,7 +508,7 @@ pub(crate) fn parse_file(bytes: &[u8]) -> Result<(String, Vec<(String, Value)>)>
                 if mi != MI_MATRIX {
                     continue;
                 }
-                parse_matrix(data, endian)?
+                parse_matrix(data, endian, &objs)?
             }
             // top-level elements other than arrays carry no variables
             _ => continue,

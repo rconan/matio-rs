@@ -1,6 +1,6 @@
 //! Conversions from [Value] into Rust types
 
-use super::value::{Class, Data, Sparse, Value};
+use super::value::{Class, Data, Sparse, StringArray, Value};
 use super::{Error, Result};
 
 fn mismatch(expected: impl ToString, found: impl ToString) -> Error {
@@ -88,26 +88,50 @@ numeric! {
     u64 => UInt64
 }
 
-/// A row char array
+/// The elements of a string array, which must not be `<missing>`
+fn strings(s: &StringArray) -> Result<Vec<String>> {
+    s.strings()
+        .iter()
+        .map(|s| s.clone().ok_or_else(|| mismatch("a string", "<missing>")))
+        .collect()
+}
+
+/// A row char array, or a 1x1 string
 impl TryFrom<&Value> for String {
     type Error = Error;
     fn try_from(value: &Value) -> Result<Self> {
-        value
-            .as_char()
-            .ok_or_else(|| mismatch(Class::Char, value.class()))?
-            .to_row_string()
+        match value {
+            Value::Char(c) => c.to_row_string(),
+            Value::String(s) => match strings(s)?.as_mut_slice() {
+                [s] => Ok(std::mem::take(s)),
+                x => Err(Error::Scalar(x.len())),
+            },
+            v => Err(mismatch(Class::Char, v.class())),
+        }
     }
 }
 
-/// A cell array of row char arrays, or the rows of a char matrix
+/// A cell array of row char arrays or strings, the rows of a char matrix, or a string array
 impl TryFrom<&Value> for Vec<String> {
     type Error = Error;
     fn try_from(value: &Value) -> Result<Self> {
         match value {
             Value::Cell(c) => c.cells().iter().map(String::try_from).collect(),
             Value::Char(c) => c.rows(),
+            Value::String(s) => strings(s),
             v => Err(mismatch("cell of char", v.class())),
         }
+    }
+}
+
+/// A string array
+impl TryFrom<&Value> for StringArray {
+    type Error = Error;
+    fn try_from(value: &Value) -> Result<Self> {
+        value
+            .as_string()
+            .cloned()
+            .ok_or_else(|| mismatch(Class::String, value.class()))
     }
 }
 

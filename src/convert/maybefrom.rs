@@ -118,6 +118,7 @@ from_value! {
     &[&str], Vec<&str>, Vec<String>, &[String],
     Value,
     crate::pure::Sparse,
+    crate::pure::StringArray,
 }
 
 impl<'a> MayBeFrom<&Vec<&str>> for Mat<'a> {

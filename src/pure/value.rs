@@ -23,6 +23,8 @@ pub enum Class {
     UInt64,
     Function,
     Opaque,
+    /// MATLAB `string` arrays (stored as opaque objects)
+    String,
     Unknown(u8),
 }
 
@@ -71,6 +73,7 @@ impl fmt::Display for Class {
             Self::UInt64 => "uint64",
             Self::Function => "function_handle",
             Self::Opaque => "opaque",
+            Self::String => "string",
             Self::Unknown(c) => return write!(f, "unknown class {c}"),
         };
         f.write_str(s)
@@ -279,6 +282,7 @@ pub enum Value {
     Cell(Cell),
     Struct(Struct),
     Sparse(Sparse),
+    String(StringArray),
     /// A class this reader does not decode yet (objects, function handles, ...)
     Unsupported { class: Class, dims: Vec<usize> },
 }
@@ -291,6 +295,7 @@ impl Value {
             Value::Cell(v) => &v.dims,
             Value::Struct(v) => &v.dims,
             Value::Sparse(v) => &v.dims,
+            Value::String(v) => &v.dims,
             Value::Unsupported { dims, .. } => dims,
         }
     }
@@ -312,6 +317,7 @@ impl Value {
             Value::Cell(_) => Class::Cell,
             Value::Struct(_) => Class::Struct,
             Value::Sparse(_) => Class::Sparse,
+            Value::String(_) => Class::String,
             Value::Unsupported { class, .. } => *class,
         }
     }
@@ -342,6 +348,12 @@ impl Value {
     pub fn as_sparse(&self) -> Option<&Sparse> {
         match self {
             Value::Sparse(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn as_string(&self) -> Option<&StringArray> {
+        match self {
+            Value::String(v) => Some(v),
             _ => None,
         }
     }
@@ -842,5 +854,69 @@ where
 impl From<Sparse> for Value {
     fn from(v: Sparse) -> Self {
         Value::Sparse(v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// String arrays
+
+/// A MATLAB `string` array, in column-major order
+///
+/// Unlike a char array, each element is a whole string, and may be `<missing>` (`None`).
+///
+/// ```
+/// use matio_rs::pure::{MatFile, StringArray};
+/// # let file = tempfile::NamedTempFile::new().unwrap();
+/// MatFile::new()
+///     .with("s", StringArray::scalar("hello"))?
+///     .with("names", StringArray::row(["ada", "grace"]))?
+///     .with("m", StringArray::new(vec![1, 2], vec![Some("x".into()), None])?)?
+///     .save(&file)?;
+/// let f = MatFile::load(&file)?;
+/// let s: String = f.var("s")?;
+/// let names: Vec<String> = f.var("names")?;
+/// assert_eq!(f.get("m").unwrap().as_string().unwrap().strings(), [Some("x".into()), None]);
+/// # assert_eq!((s.as_str(), names), ("hello", vec!["ada".to_string(), "grace".into()]));
+/// # Ok::<(), matio_rs::pure::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct StringArray {
+    pub(crate) dims: Vec<usize>,
+    pub(crate) strings: Vec<Option<String>>,
+}
+
+impl StringArray {
+    /// Creates a string array of dimensions `dims` from column-major elements
+    pub fn new(dims: Vec<usize>, strings: Vec<Option<String>>) -> Result<Self> {
+        check_dims(&dims, strings.len())?;
+        Ok(Self { dims, strings })
+    }
+    /// A 1x1 string
+    pub fn scalar(s: impl Into<String>) -> Self {
+        Self {
+            dims: vec![1, 1],
+            strings: vec![Some(s.into())],
+        }
+    }
+    /// A 1xN string array
+    pub fn row<S: Into<String>>(strings: impl IntoIterator<Item = S>) -> Self {
+        let strings: Vec<Option<String>> = strings.into_iter().map(|s| Some(s.into())).collect();
+        Self {
+            dims: vec![1, strings.len()],
+            strings,
+        }
+    }
+    pub fn dims(&self) -> &[usize] {
+        &self.dims
+    }
+    /// The elements, in column-major order; `None` is `<missing>`
+    pub fn strings(&self) -> &[Option<String>] {
+        &self.strings
+    }
+}
+
+impl From<StringArray> for Value {
+    fn from(s: StringArray) -> Self {
+        Value::String(s)
     }
 }

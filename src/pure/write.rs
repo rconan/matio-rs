@@ -7,8 +7,11 @@ use super::parse::{
     FLAG_COMPLEX, FLAG_LOGICAL, MI_COMPRESSED, MI_DOUBLE, MI_INT8, MI_INT16, MI_INT32, MI_INT64,
     MI_MATRIX, MI_SINGLE, MI_UINT8, MI_UINT16, MI_UINT32, MI_UINT64, MI_UTF16,
 };
-use super::value::{Char, Class, Data, Value};
+use super::mcos::Builder;
+use super::value::{Char, Class, Data, Numeric, Value};
 use super::{Compression, Error, Result, check_name};
+
+const HEADER_LEN: usize = 128;
 use flate2::write::ZlibEncoder;
 use std::io::Write;
 
@@ -95,7 +98,10 @@ pub(super) fn char_units(c: &Char) -> Result<(Vec<usize>, Vec<u16>)> {
 }
 
 /// Encodes the payload of a `miMATRIX` element
-fn matrix(name: &str, value: &Value) -> Result<Vec<u8>> {
+fn matrix(name: &str, value: &Value, objs: &Builder) -> Result<Vec<u8>> {
+    if let Value::String(s) = value {
+        return opaque(name, "string", &matrix("", &objs.reference(s), objs)?);
+    }
     let mut out = Vec::new();
 
     // array flags
@@ -157,7 +163,7 @@ fn matrix(name: &str, value: &Value) -> Result<Vec<u8>> {
         }
         Value::Cell(c) => {
             for v in c.cells() {
-                element(&mut out, MI_MATRIX, &matrix("", v)?)?;
+                element(&mut out, MI_MATRIX, &matrix("", v, objs)?)?;
             }
         }
         Value::Struct(s) => {
@@ -173,7 +179,7 @@ fn matrix(name: &str, value: &Value) -> Result<Vec<u8>> {
             }
             element(&mut out, MI_INT8, &names)?;
             for v in &s.values {
-                element(&mut out, MI_MATRIX, &matrix("", v)?)?;
+                element(&mut out, MI_MATRIX, &matrix("", v, objs)?)?;
             }
         }
         Value::Sparse(s) => {
@@ -199,6 +205,7 @@ fn matrix(name: &str, value: &Value) -> Result<Vec<u8>> {
                 element(&mut out, MI_DOUBLE, &doubles(imag))?;
             }
         }
+        Value::String(_) => unreachable!("written as an object"),
         Value::Unsupported { .. } => unreachable!("rejected by class_code"),
     }
     Ok(out)
@@ -226,11 +233,71 @@ pub(super) fn header_for(version: u16, kind: &str, suffix: &str) -> [u8; 128] {
     h
 }
 
-/// Encodes the top-level element of the variable `name`
-pub(crate) fn variable(name: &str, value: &Value, compression: Compression) -> Result<Vec<u8>> {
-    check_name(name)?;
+/// Encodes an object of a MATLAB class: its data is the encoded `miMATRIX` payload `data`
+fn opaque(name: &str, class: &str, data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    element(&mut out, MI_UINT32, &[17u32.to_le_bytes(), [0; 4]].concat())?;
+    element(&mut out, MI_INT8, name.as_bytes())?;
+    element(&mut out, MI_INT8, b"MCOS")?;
+    element(&mut out, MI_INT8, class.as_bytes())?;
+    element(&mut out, MI_MATRIX, data)?;
+    Ok(out)
+}
+
+/// The payload of a 1x1 struct with the single field `MCOS`, holding `value`
+fn mcos_struct(value: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    element(&mut out, MI_UINT32, &[2u32.to_le_bytes(), [0; 4]].concat())?;
+    element(&mut out, MI_INT32, &[1i32.to_le_bytes(), 1i32.to_le_bytes()].concat())?;
+    element(&mut out, MI_INT8, b"")?;
+    element(&mut out, MI_INT32, &5i32.to_le_bytes())?;
+    element(&mut out, MI_INT8, b"MCOS\0")?;
+    element(&mut out, MI_MATRIX, value)?;
+    Ok(out)
+}
+
+/// The subsystem data: a `uint8` array holding a MAT-file stream, as MATLAB writes it
+fn subsystem(objs: &Builder) -> Result<Value> {
+    let stream = |payload: &[u8]| -> Result<Vec<u8>> {
+        let mut s = vec![0x00, 0x01, b'I', b'M', 0, 0, 0, 0];
+        element(&mut s, MI_MATRIX, payload)?;
+        Ok(s)
+    };
+    // the FileWrapper__ object holding the cells of every object
+    let cells = objs.cells();
+    let mut cell = Vec::new();
+    element(&mut cell, MI_UINT32, &[1u32.to_le_bytes(), [0; 4]].concat())?;
+    let dims = [(cells.len() as i32).to_le_bytes(), 1i32.to_le_bytes()].concat();
+    element(&mut cell, MI_INT32, &dims)?;
+    element(&mut cell, MI_INT8, b"")?;
+    for (k, v) in cells.iter().enumerate() {
+        // MATLAB writes the second cell as an empty miMATRIX element
+        let data = if k == 1 { Vec::new() } else { matrix("", v, objs)? };
+        element(&mut cell, MI_MATRIX, &data)?;
+    }
+    let wrapper = opaque("", "FileWrapper__", &cell)?;
+    let mut data = stream(&mcos_struct(&wrapper)?)?;
+    // followed by a uint8 array holding a stream of the same struct, without objects
+    let empty = stream(&mcos_struct(&[])?)?;
+    let empty = Value::Numeric(Numeric {
+        dims: vec![1, empty.len()],
+        real: Data::UInt8(empty),
+        imag: None,
+        logical: false,
+    });
+    element(&mut data, MI_MATRIX, &matrix("", &empty, objs)?)?;
+    Ok(Value::Numeric(Numeric {
+        dims: vec![1, data.len()],
+        real: Data::UInt8(data),
+        imag: None,
+        logical: false,
+    }))
+}
+
+/// Encodes a top-level element: a variable, or the unnamed subsystem data
+fn top_level(name: &str, value: &Value, objs: &Builder, compression: Compression) -> Result<Vec<u8>> {
     let mut el = Vec::new();
-    element(&mut el, MI_MATRIX, &matrix(name, value)?)?;
+    element(&mut el, MI_MATRIX, &matrix(name, value, objs)?)?;
     Ok(match compression {
         Compression::None => el,
         Compression::Zlib => {
@@ -247,15 +314,46 @@ pub(crate) fn variable(name: &str, value: &Value, compression: Compression) -> R
     })
 }
 
+/// Encodes the top-level element of the variable `name`, which must not hold strings
+///
+/// String arrays are objects that live in the subsystem written at the end of the file,
+/// so they are only written by [write_file].
+pub(crate) fn variable(name: &str, value: &Value, compression: Compression) -> Result<Vec<u8>> {
+    check_name(name)?;
+    let objs = Builder::new([value]);
+    if !objs.is_empty() {
+        return Err(Error::Unsupported(
+            "appending string arrays: write them with pure::MatFile".into(),
+        ));
+    }
+    top_level(name, value, &objs, compression)
+}
+
 /// Writes a Level-5 MAT-file
 pub(crate) fn write_file<W: Write>(
     w: &mut W,
     vars: &[(String, Value)],
     compression: Compression,
 ) -> Result<()> {
-    w.write_all(&header())?;
-    for (name, value) in vars {
-        w.write_all(&variable(name, value, compression)?)?;
+    let objs = Builder::new(vars.iter().map(|(_, v)| v));
+    if objs.is_empty() {
+        w.write_all(&header())?;
+        for (name, value) in vars {
+            check_name(name)?;
+            w.write_all(&top_level(name, value, &objs, compression)?)?;
+        }
+        return Ok(());
     }
+    // the header points to the subsystem, after the variables
+    let mut body = Vec::new();
+    for (name, value) in vars {
+        check_name(name)?;
+        body.extend(top_level(name, value, &objs, compression)?);
+    }
+    let mut h = header();
+    h[116..124].copy_from_slice(&((HEADER_LEN + body.len()) as u64).to_le_bytes());
+    w.write_all(&h)?;
+    w.write_all(&body)?;
+    w.write_all(&top_level("", &subsystem(&objs)?, &objs, compression)?)?;
     Ok(())
 }
